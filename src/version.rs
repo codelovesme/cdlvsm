@@ -63,9 +63,8 @@ impl Version {
 
 /// A numeric part: ASCII digits, no leading zero, fits in a u64.
 fn numeric(s: &str) -> Option<u64> {
-    let canonical = !s.is_empty()
-        && s.bytes().all(|b| b.is_ascii_digit())
-        && (s == "0" || !s.starts_with('0'));
+    let canonical =
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'));
     canonical.then(|| s.parse().ok()).flatten()
 }
 
@@ -291,11 +290,25 @@ mod tests {
             assert!(Version::parse(bad).is_none(), "{bad}");
             assert!(Constraint::parse(&format!(">={bad}")).is_err(), "{bad}");
         }
-        for good in ["0.0.0", "v10.20.30", "1.2.3-0", "1.2.3-0a", "1.2.3-x-y.10", "1.2.3-01a"] {
+        for good in [
+            "0.0.0",
+            "v10.20.30",
+            "1.2.3-0",
+            "1.2.3-0a",
+            "1.2.3-x-y.10",
+            "1.2.3-01a",
+        ] {
             assert!(Version::parse(good).is_some(), "{good}");
         }
         // Ord agrees with Eq: equal order means the same version.
-        let tags = ["1.2.3-1", "1.2.3-1a", "1.2.3-a", "1.2.3-a.1", "1.2.3", "v1.2.3"];
+        let tags = [
+            "1.2.3-1",
+            "1.2.3-1a",
+            "1.2.3-a",
+            "1.2.3-a.1",
+            "1.2.3",
+            "v1.2.3",
+        ];
         for a in tags {
             for b in tags {
                 let (x, y) = (Version::parse(a).unwrap(), Version::parse(b).unwrap());

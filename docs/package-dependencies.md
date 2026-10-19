@@ -163,9 +163,16 @@ replacement never arrived (or deletes it if it did).
 
 `packages/<pkg>/<tag>/.cdlvsm-resolution` lists that version's
 dependencies as resolved (`dep=<pkg>|<bind>|<version>|<feature>|<constraint>`).
-Who needs a package is computed from these records of every active version
+Who needs a package is computed from these records of every *live* version
 (and, for versions installed before records existed, from their package
-information) — there is no separate index to fall out of step. `cdlvsm list`
+information) — there is no separate index to fall out of step. The graph's
+nodes are (package, version): the active version of each package is live,
+and so is every version an exact binding of a live version reaches, with its
+own dependencies — so a runtime kept beside a newer active one keeps what it
+needs (against uninstall, autoremove and upgrades) until nothing uses it.
+Making another version active replaces only the old active version's
+dependencies; a retained inactive version's still count, conservatively,
+until autoremove reclaims it. The walk visits each installed version once. `cdlvsm list`
 shows `[auto]`, `[with …]`, `needed by …` and side-by-side versions in use.
 
 ## Removal

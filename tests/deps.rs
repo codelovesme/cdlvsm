@@ -460,6 +460,82 @@ fn uninstall_keeps_what_others_need_and_orphans_are_explicit() {
     assert!(!e.pkg("notes").exists() && !e.pkg("syncd").exists());
 }
 
+#[test]
+fn a_retained_runtime_version_keeps_what_it_needs_until_it_is_unused() {
+    // rt v1 is kept beside the active v2 for app's exact binding, and only
+    // v1 needs helper: helper is live through (rt, v1), not through rt.
+    let e = Env::new("retained");
+    e.source("rt", "side-by-side=1\n");
+    for n in ["helper", "app"] {
+        e.source(n, "");
+    }
+    e.publish("helper", "v1.0.0", "");
+    e.publish("rt", "v1.0.0", "requires=helper <2.0.0 pin=v1.0.0\n");
+    e.publish("rt", "v2.0.0", "");
+    e.publish(
+        "app",
+        "v1.0.0",
+        "requires=rt =1.0.0 pin=v1.0.0 bind=exact\n",
+    );
+    e.ok(&["install", "rt"]);
+    e.ok(&["install", "app"]);
+    assert_eq!(e.current("rt"), "v2.0.0");
+    assert_eq!(e.versions("rt"), ["v1.0.0", "v2.0.0"]);
+    assert!(e.meta("helper").contains("reason=auto"));
+
+    // Protected against uninstall and autoremove...
+    let o = e.fails(&["uninstall", "helper"]);
+    assert!(
+        o.stderr
+            .contains("rt requires helper <2.0.0 (uses helper v1.0.0)"),
+        "{}",
+        o.stderr
+    );
+    assert!(e.ok(&["autoremove"]).stdout.contains("Nothing to remove."));
+    assert_eq!(e.versions("rt"), ["v1.0.0", "v2.0.0"]);
+    assert!(e.pkg("helper").join("v1.0.0/helper").exists());
+
+    // ...and against an incompatible upgrade, requested directly or brought
+    // in by a new active rt (which replaces v2's dependencies, not v1's).
+    e.publish("helper", "v2.0.0", "");
+    let o = e.fails(&["install", "helper"]);
+    assert!(
+        o.stderr.contains("rt requires helper <2.0.0"),
+        "{}",
+        o.stderr
+    );
+    e.publish("rt", "v3.0.0", "requires=helper >=2.0.0\n");
+    let o = e.fails(&["install", "rt"]);
+    assert!(
+        o.stderr.contains("rt requires helper <2.0.0"),
+        "{}",
+        o.stderr
+    );
+    assert_eq!(e.current("rt"), "v2.0.0");
+    assert_eq!(e.current("helper"), "v1.0.0");
+
+    // Once nothing uses rt v1, it and then helper are reclaimable.
+    let o = e.ok(&["uninstall", "app"]);
+    assert!(
+        o.stderr.contains("no longer needed: helper, rt v1.0.0"),
+        "{}",
+        o.stderr
+    );
+    let o = e.ok(&["autoremove"]);
+    assert!(o.stdout.contains("Removed rt v1.0.0"), "{}", o.stdout);
+    assert!(o.stdout.contains("Uninstalled helper."), "{}", o.stdout);
+    assert_eq!(e.versions("rt"), ["v2.0.0"]);
+    assert!(!e.pkg("helper").exists());
+
+    // Removed together with the only binding that keeps rt v1, helper may go.
+    e.ok(&["install", "app"]);
+    assert_eq!(e.current("helper"), "v1.0.0");
+    e.ok(&["uninstall", "app", "helper"]);
+    assert!(!e.pkg("helper").exists());
+    let o = e.ok(&["autoremove"]);
+    assert!(o.stdout.contains("Removed rt v1.0.0"), "{}", o.stdout);
+}
+
 // --- concurrency ------------------------------------------------------------------
 
 #[test]

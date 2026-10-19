@@ -16,6 +16,7 @@
 //! no separate index to drift out of step. A version installed before this
 //! record existed is read through its package information instead.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -298,26 +299,39 @@ pub fn installed_names() -> Vec<String> {
 
 /// The dependencies of `pkg`'s active version.
 pub fn edges_of(pkg: &str) -> Vec<Edge> {
-    let Some(tag) = active(pkg) else {
-        return Vec::new();
-    };
-    let dir = paths::package_dir(pkg).join(&tag);
-    if let Ok(text) = fs::read_to_string(dir.join(RESOLUTION)) {
-        return parse_resolution(pkg, &tag, &text);
+    match active(pkg) {
+        Some(tag) => edges_of_version(pkg, &tag),
+        None => Vec::new(),
     }
-    // Installed before resolutions were recorded: what its information says,
-    // bound to whatever is active now.
-    let features = read_meta(pkg)
-        .ok()
-        .flatten()
-        .map(|m| m.features)
-        .unwrap_or_default();
+}
+
+/// The dependencies of one installed version of `pkg`: its resolution
+/// record, else (installed before records existed) what its information
+/// says, bound to whatever is active now.
+pub fn edges_of_version(pkg: &str, tag: &str) -> Vec<Edge> {
+    let dir = paths::package_dir(pkg).join(tag);
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    if let Ok(text) = fs::read_to_string(dir.join(RESOLUTION)) {
+        return parse_resolution(pkg, tag, &text);
+    }
+    // Recorded features belong to the active version.
+    let features = if active(pkg).as_deref() == Some(tag) {
+        read_meta(pkg)
+            .ok()
+            .flatten()
+            .map(|m| m.features)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let info = info_of(pkg, &dir).unwrap_or_default();
     info.deps(&features)
         .into_iter()
         .map(|d| Edge {
             from: pkg.to_string(),
-            from_tag: tag.clone(),
+            from_tag: tag.to_string(),
             resolved: active(&d.name).unwrap_or_default(),
             to: d.name,
             constraint: d.constraint,
@@ -327,13 +341,49 @@ pub fn edges_of(pkg: &str) -> Vec<Edge> {
         .collect()
 }
 
-/// Every installed package's dependency on `pkg`.
-pub fn dependents(pkg: &str) -> Vec<Edge> {
-    installed_names()
+/// Every dependency of every *live* installed version: the active version of
+/// each installed package, and — transitively — each inactive version an
+/// exact binding of a live version reaches (a runtime kept beside a newer
+/// active one, with its own dependencies). Versions nothing live reaches
+/// (old ones kept from earlier upgrades, freed side-by-side versions) need
+/// nothing. Nodes are (package, version), so each edge keeps its owner.
+///
+/// Packages in `without` count as already removed (what `uninstall` asks
+/// about). Each node is expanded once, and only nodes with a version
+/// directory have edges, so the walk is bounded by the installed versions;
+/// no edge from a live node is ever left out.
+pub fn live_edges(without: &[String]) -> Vec<Edge> {
+    let mut seen: BTreeSet<(String, String)> = installed_names()
         .into_iter()
-        .filter(|n| n != pkg)
-        .flat_map(|n| edges_of(&n))
-        .filter(|e| e.to == pkg)
+        .filter(|n| !without.contains(n))
+        .filter_map(|n| active(&n).map(|t| (n, t)))
+        .collect();
+    let mut queue: Vec<(String, String)> = seen.iter().cloned().collect();
+    let mut edges = Vec::new();
+    while let Some((pkg, tag)) = queue.pop() {
+        for e in edges_of_version(&pkg, &tag) {
+            let node = (e.to.clone(), e.resolved.clone());
+            if e.bind == Bind::Exact && !without.contains(&e.to) && seen.insert(node.clone()) {
+                queue.push(node);
+            }
+            edges.push(e);
+        }
+    }
+    edges.sort_by(|a, b| (&a.from, &a.from_tag, &a.to).cmp(&(&b.from, &b.from_tag, &b.to)));
+    edges
+}
+
+/// Every live installed version's dependency on `pkg` (see `live_edges`),
+/// from other packages.
+pub fn dependents(pkg: &str) -> Vec<Edge> {
+    dependents_without(pkg, &[])
+}
+
+/// `dependents`, with the packages in `without` counted as removed.
+pub fn dependents_without(pkg: &str, without: &[String]) -> Vec<Edge> {
+    live_edges(without)
+        .into_iter()
+        .filter(|e| e.to == pkg && e.from != pkg)
         .collect()
 }
 

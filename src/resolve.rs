@@ -48,7 +48,8 @@ pub trait World {
     fn versions(&self, name: &str) -> Vec<String>;
     /// Dependencies of `name`'s active version.
     fn edges_of(&self, name: &str) -> Vec<Edge>;
-    /// Every installed package's dependency on `name`.
+    /// Every live installed version's dependency on `name`: active versions
+    /// and the inactive ones exact bindings keep (see `state::live_edges`).
     fn dependents(&self, name: &str) -> Vec<Edge>;
     fn features_of(&self, name: &str) -> Vec<String>;
     fn env_pin(&self, src: &Source) -> Option<String>;
@@ -169,9 +170,11 @@ pub struct Request {
 struct Planner<'w, W: World> {
     world: &'w mut W,
     plan: Plan,
-    /// Packages whose active version this plan replaces: their installed
-    /// dependencies give way to the planned ones.
-    replaced: BTreeSet<String>,
+    /// Packages whose active version this plan replaces, with that version
+    /// (`""` when none is installed): its dependencies give way to the
+    /// planned ones. Inactive versions of the same package kept alive by an
+    /// exact binding are not replaced, so their dependencies still count.
+    replaced: BTreeSet<(String, String)>,
 }
 
 pub fn plan<W: World>(world: &mut W, req: &Request) -> Result<Plan> {
@@ -195,15 +198,16 @@ pub fn plan<W: World>(world: &mut W, req: &Request) -> Result<Plan> {
             ));
         }
     }
-    let action = match world.active(&req.name) {
+    let was_active = world.active(&req.name);
+    let action = match &was_active {
         None => Action::Install,
-        Some(a) if a == req.tag => Action::Reinstall,
-        Some(a) => Action::Switch { from: a },
+        Some(a) if *a == req.tag => Action::Reinstall,
+        Some(a) => Action::Switch { from: a.clone() },
     };
     let mut p = Planner {
         world,
         plan: Plan::default(),
-        replaced: BTreeSet::from([req.name.clone()]),
+        replaced: BTreeSet::from([(req.name.clone(), was_active.unwrap_or_default())]),
     };
     if action != Action::Reinstall {
         p.refuse_if_blocked(&req.name, &req.tag, &format!("{} {}", req.name, req.tag))?;
@@ -273,11 +277,11 @@ impl<W: World> Planner<'_, W> {
     /// Installed packages (and planned ones) bound to `pkg`'s active
     /// version that would not accept `tag`.
     fn blockers(&self, pkg: &str, tag: &str) -> Vec<Edge> {
-        let installed = self
-            .world
-            .dependents(pkg)
-            .into_iter()
-            .filter(|e| !self.replaced.contains(&e.from));
+        let installed = self.world.dependents(pkg).into_iter().filter(|e| {
+            !self
+                .replaced
+                .contains(&(e.from.clone(), e.from_tag.clone()))
+        });
         installed
             .chain(self.plan.edges.iter().filter(|e| e.to == pkg).cloned())
             .filter(|e| e.bind == Bind::Active && !e.constraint.matches(tag))
@@ -319,7 +323,7 @@ impl<W: World> Planner<'_, W> {
                 "installed dependencies of {name} nest deeper than {MAX_DEPTH}"
             ));
         }
-        if self.replaced.contains(name) {
+        if self.replaced.iter().any(|(n, _)| n == name) {
             return Ok(());
         }
         for e in self.world.edges_of(name) {
@@ -470,7 +474,8 @@ impl<W: World> Planner<'_, W> {
         self.edge(dep, requester, &tag);
         let moves = action != Action::SideBySide;
         if moves {
-            self.replaced.insert(name.to_string());
+            self.replaced
+                .insert((name.to_string(), active.clone().unwrap_or_default()));
         }
         let features = if moves {
             self.world.features_of(name)
@@ -585,6 +590,26 @@ mod tests {
                     feature: None,
                 });
             }
+            self
+        }
+        /// A recorded dependency of any installed version.
+        fn bind(
+            &mut self,
+            from: &str,
+            from_tag: &str,
+            to: &str,
+            c: &str,
+            resolved: &str,
+        ) -> &mut Self {
+            self.edges.push(Edge {
+                from: from.into(),
+                from_tag: from_tag.into(),
+                to: to.into(),
+                constraint: crate::version::Constraint::parse(c).unwrap(),
+                bind: Bind::Active,
+                resolved: resolved.into(),
+                feature: None,
+            });
             self
         }
     }
@@ -765,6 +790,40 @@ mod tests {
             [
                 "sync v0.4.0 Switch { from: \"v0.3.0\" }",
                 "notes v2.0.0 Switch { from: \"v1.0.0\" }"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_retained_inactive_version_still_constrains_what_it_uses() {
+        // rt v1 stays installed beside the active v2 for an exact binding,
+        // and uses helper <2.0.0. Upgrading rt's active version replaces only
+        // v2's dependencies: v1's still refuse the helper upgrade v3 brings.
+        let mut w = Fake::default();
+        w.side_by_side.insert("rt".into());
+        w.release("helper", "v1.0.0", "")
+            .release("helper", "v2.0.0", "")
+            .release("rt", "v1.0.0", "requires=helper <2.0.0\n")
+            .release("rt", "v2.0.0", "requires=helper <2.0.0\n")
+            .release("rt", "v3.0.0", "requires=helper >=2.0.0\n")
+            .release("app", "v1.0.0", "requires=rt =1.0.0 bind=exact\n");
+        w.install("helper", "v1.0.0", &[])
+            .install("rt", "v2.0.0", &["v1.0.0"])
+            .install("app", "v1.0.0", &[]);
+        w.bind("rt", "v1.0.0", "helper", "<2.0.0", "v1.0.0");
+        let e = plan(&mut w, &req("rt", "v3.0.0")).unwrap_err().0;
+        assert!(e.contains("rt requires helper <2.0.0"), "{e}");
+        assert!(e.contains("Nothing was changed"), "{e}");
+        // Without the retained version's record, the same upgrade is allowed:
+        // the active version's own edge gives way.
+        w.edges
+            .retain(|e| !(e.from == "rt" && e.from_tag == "v1.0.0"));
+        let p = plan(&mut w, &req("rt", "v3.0.0")).unwrap();
+        assert_eq!(
+            order(&p),
+            [
+                "helper v2.0.0 Switch { from: \"v1.0.0\" }",
+                "rt v3.0.0 Switch { from: \"v2.0.0\" }"
             ]
         );
     }

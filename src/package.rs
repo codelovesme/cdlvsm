@@ -1079,7 +1079,8 @@ pub fn uninstall(names: &[String]) -> Result<()> {
     }
     let mut blocked = Vec::new();
     for name in names {
-        for e in state::dependents(name) {
+        // Versions only the removed packages kept alive need nothing.
+        for e in state::dependents_without(name, names) {
             if !names.contains(&e.from) {
                 blocked.push(e);
             }
