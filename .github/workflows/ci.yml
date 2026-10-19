@@ -44,5 +44,12 @@ jobs:
       # keep CI hermetic and fast; the uninstall-safety regression runs fully
       # offline via a hand-built fake install tree, so the property that most
       # matters is still covered on every push.
+      # The legacy Mike install fixture checks real system prerequisites but
+      # forbids installing them inside the test. Supply them on the runner.
+      - name: Desktop prerequisites for offline install tests
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends python3-gi gir1.2-webkit2-4.1 xdg-desktop-portal xdg-desktop-portal-gtk
+
       - name: Test
         run: cargo test --workspace
