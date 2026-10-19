@@ -12,22 +12,28 @@
 //! enum doesn't fit.
 //!
 //! RESERVED NAMES: `install`, `uninstall`, `upgrade`, `update`, `list`,
-//! `help`, `-h`, `--help`, `-v`, `--version` are built-ins and can never be
-//! package names. A package named one of these would be permanently
-//! unreachable via dispatch.
+//! `service`, `autoremove`, `help`, `-h`, `--help`, `-v`, `--version` are
+//! built-ins and can never be package names (catalog::RESERVED). A package
+//! named one of these would be permanently unreachable via dispatch.
 
+mod catalog;
 mod desktop;
 mod download;
 mod error;
+mod manifest;
 mod package;
 mod paths;
+mod resolve;
+mod service;
+mod state;
 mod update;
+mod version;
 
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
 use error::Result;
-use package::{InstallOpts, Package, Tier};
+use package::{InstallOpts, Tier};
 
 const VERSION: &str = concat!("cdlvsm ", env!("CARGO_PKG_VERSION"));
 
@@ -65,6 +71,20 @@ fn run(args: &[String]) -> Result<i32> {
         "upgrade" => cmd_upgrade(&args[2..]),
         "update" => cmd_update(&args[2..]),
         "list" => package::list().map(|_| 0),
+        "autoremove" => {
+            if args.len() > 2 {
+                eprintln!("error: 'cdlvsm autoremove' takes no arguments");
+                return Ok(1);
+            }
+            package::autoremove().map(|_| 0)
+        }
+        "service" => match (args.get(2), args.get(3), args.len()) {
+            (Some(pkg), Some(verb), 4) => package::service_command(pkg, verb),
+            _ => {
+                eprintln!("error: usage: cdlvsm service <package> <start|stop|restart|status|install-unit|uninstall-unit>");
+                Ok(1)
+            }
+        },
         // A flag-looking first arg is never a package name — a typo like
         // `cdlvsm -x` should be "unknown command", not "install a package
         // named -x".
@@ -88,49 +108,63 @@ fn cmd_install(rest: &[String]) -> Result<i32> {
         }
     };
 
-    let pkg = match Package::parse(name) {
-        Some(p) => p,
-        None => {
-            eprintln!("error: unknown package '{name}'");
-            print_usage();
-            return Ok(1);
-        }
-    };
+    if catalog::source(name).is_none() {
+        eprintln!("error: unknown package '{name}'");
+        print_usage();
+        return Ok(1);
+    }
 
-    let mut tier = Tier::Sdk;
-    let mut link = false;
-    let mut desktop = true;
-    for arg in &rest[1..] {
+    let mut opts = InstallOpts {
+        tier: Tier::Sdk,
+        link: false,
+        desktop: true,
+        features: Vec::new(),
+        service: true,
+        dry_run: false,
+    };
+    let mut flags = rest[1..].iter();
+    while let Some(arg) = flags.next() {
         match arg.as_str() {
-            "--runtime" => tier = Tier::Runtime,
-            "--sdk" => tier = Tier::Sdk,
-            "--link" => link = true,
-            "--no-desktop" => desktop = false,
+            "--runtime" => opts.tier = Tier::Runtime,
+            "--sdk" => opts.tier = Tier::Sdk,
+            "--link" => opts.link = true,
+            "--no-desktop" => opts.desktop = false,
+            "--no-service" => opts.service = false,
+            "--dry-run" => opts.dry_run = true,
+            "--with" => match flags.next() {
+                Some(f) => opts.features.push(f.clone()),
+                None => {
+                    eprintln!("error: --with needs a feature name");
+                    return Ok(1);
+                }
+            },
+            other if other.starts_with("--with=") => {
+                opts.features.push(other["--with=".len()..].to_string())
+            }
             other => {
                 eprintln!("error: unknown flag '{other}' for 'cdlvsm install {name}'");
                 return Ok(1);
             }
         }
     }
+    opts.features.sort();
+    opts.features.dedup();
 
-    pkg.install(&InstallOpts {
-        tier,
-        link,
-        desktop,
-    })?;
+    package::install(name, &opts)?;
     Ok(0)
 }
 
 fn cmd_uninstall(rest: &[String]) -> Result<i32> {
-    let name = match rest.first() {
-        Some(n) => n.as_str(),
-        None => {
-            eprintln!("error: missing package name");
-            print_usage();
-            return Ok(1);
-        }
-    };
-    package::uninstall(name)?;
+    if rest.is_empty() {
+        eprintln!("error: missing package name");
+        print_usage();
+        return Ok(1);
+    }
+    if let Some(flag) = rest.iter().find(|a| a.starts_with('-')) {
+        eprintln!("error: unknown flag '{flag}' for 'cdlvsm uninstall'");
+        return Ok(1);
+    }
+    package::uninstall(rest)?;
     Ok(0)
 }
 
@@ -173,7 +207,7 @@ fn dispatch(name: &str, rest: &[String]) -> Result<i32> {
     let target = paths::dispatch_target(name);
     if !target.exists() {
         // Distinguish "known package, not installed" from "unknown name".
-        if Package::parse(name).is_some() {
+        if catalog::source(name).is_some() {
             eprintln!("error: '{name}' is not installed — run `cdlvsm install {name}` first.");
         } else {
             eprintln!(
@@ -213,10 +247,15 @@ fn print_usage() {
     println!();
     println!("Usage:");
     println!("  cdlvsm install <package> [--runtime] [--link] [--no-desktop]");
-    println!("  cdlvsm uninstall <package>");
+    println!("                 [--with <feature>] [--no-service] [--dry-run]");
+    println!("  cdlvsm uninstall <package>...");
+    println!(
+        "  cdlvsm autoremove                remove what was installed only for removed packages"
+    );
     println!("  cdlvsm upgrade [package]");
     println!("  cdlvsm update");
     println!("  cdlvsm list");
+    println!("  cdlvsm service <package> <start|stop|restart|status|install-unit|uninstall-unit>");
     println!("  cdlvsm <package> <args...>       run an installed package's binary");
     println!();
     println!("Packages:");
@@ -227,6 +266,7 @@ fn print_usage() {
     println!("  console   the codelovesme console, a terminal in its own window: `cdlvsm console`");
     println!("  mike      Mike's desktop app: `cdlvsm mike`");
     println!("  mike-desktop  legacy name for Mike");
+    println!("  mike-service  Mike's shared local service, alone (headless servers too)");
     println!("  todo      To Do in a window of its own: `cdlvsm todo`");
     println!("  home      Home in a window of its own: `cdlvsm home`");
     println!();
@@ -238,6 +278,9 @@ fn print_usage() {
         "  --no-desktop  an app (ide, console, mike, todo, home) is not added to the desktop's applications"
     );
     println!("              menu / search (it is by default; Linux and macOS)");
+    println!("  --with <feature>  enable a package's optional feature and what it needs");
+    println!("  --no-service  do not register a service package's systemd user unit");
+    println!("  --dry-run     resolve and download, print the plan, change nothing");
     println!();
     println!("  `upgrade` takes no flags — it reuses the recorded install settings.");
     println!("  To change tier/--link, re-run `cdlvsm install <package>` with flags.");
@@ -252,7 +295,12 @@ fn print_usage() {
     println!("  CDLVSM_IDE_VERSION       pin ide's version instead of latest");
     println!("  CDLVSM_CONSOLE_VERSION   pin console's version instead of latest");
     println!("  CDLVSM_MIKE_DESKTOP_VERSION   pin Mike's version instead of latest");
+    println!("  CDLVSM_MIKE_SERVICE_VERSION   pin the Mike service's version instead of latest");
     println!("  CDLVSM_TODO_VERSION      pin the To Do window's version instead of latest");
     println!("  CDLVSM_HOME_VERSION      pin the Home window's version instead of latest");
     println!("  CDLVSM_CLI_VERSION       pin cdlvsm's own version for `update` (e.g. v0.3.0)");
+    println!(
+        "  CDLVSM_LOCAL_RELEASES    install from a local directory laid out like GitHub releases"
+    );
+    println!("  CDLVSM_NO_SYSTEM_INSTALL=1  report missing OS packages instead of installing them");
 }

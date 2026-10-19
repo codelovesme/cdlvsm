@@ -1,0 +1,3 @@
+# Releases before cdlvsm-package.info: the ide bundle runs on the active Code.
+format=1
+requires=code

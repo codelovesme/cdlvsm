@@ -1,0 +1,6 @@
+# Mike Desktop releases before cdlvsm-package.info (0.4.x and earlier)
+# carry their own companion and run it on the active Code 2.12.1+.
+# Releases from 0.5 on declare their own dependencies (the shared service).
+format=1
+requires=code >=2.12.1
+system=webkitgtk document-portal

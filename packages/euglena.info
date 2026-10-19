@@ -1,0 +1,6 @@
+# Releases before cdlvsm-package.info: euglena runs apps through Code and
+# stores the interpreter path, so it is pointed at the code shim again
+# whenever the active Code moves.
+format=1
+requires=code
+on-dependency-change=code code set {shim:code}

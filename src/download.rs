@@ -89,46 +89,153 @@ pub fn extract(tarball: &Path, into: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The asset file names attached to release `tag` of `owner/repo`.
+/// One asset attached to a release, with GitHub's published digest when the
+/// release listing carries one (`"digest": "sha256:…"`).
+pub struct Asset {
+    pub name: String,
+    pub sha256: Option<String>,
+}
+
+/// The assets attached to release `tag` of `owner/repo`.
 ///
 /// `None` when the listing can't be fetched (offline, rate-limited, private
 /// repo) — callers then fall back to the conventional constructed name and let
 /// the download itself surface the error.
 ///
 /// Same grep-style extraction as `latest_tag`: `browser_download_url` appears
-/// only inside the assets array, so its basename is the asset name.
-pub fn release_assets(repo: &str, tag: &str) -> Option<Vec<String>> {
+/// only inside the assets array, so its basename is the asset name; the
+/// `digest` field comes earlier in the same asset object.
+pub fn release_assets(repo: &str, tag: &str) -> Option<Vec<Asset>> {
     let url = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
     let out = Command::new("curl").args(["-fsSL", &url]).output().ok()?;
     if !out.status.success() {
         return None;
     }
     let body = String::from_utf8_lossy(&out.stdout);
-    let mut names = Vec::new();
+    let mut assets = Vec::new();
+    let mut digest: Option<String> = None;
     for line in body.lines() {
-        let Some(idx) = line.find("\"browser_download_url\"") else {
+        if let Some(value) = json_string(line, "\"digest\"") {
+            digest = value.strip_prefix("sha256:").map(str::to_ascii_lowercase);
+            continue;
+        }
+        let Some(value) = json_string(line, "\"browser_download_url\"") else {
             continue;
         };
-        let rest = &line[idx..];
-        let Some(colon) = rest.find(':') else {
-            continue;
-        };
-        let after = &rest[colon + 1..];
-        let Some(start) = after.find('"') else {
-            continue;
-        };
-        let tail = &after[start + 1..];
-        let Some(end) = tail.find('"') else { continue };
-        if let Some(name) = tail[..end].rsplit('/').next() {
+        if let Some(name) = value.rsplit('/').next() {
             if !name.is_empty() {
-                names.push(name.to_string());
+                assets.push(Asset {
+                    name: name.to_string(),
+                    sha256: digest.take(),
+                });
             }
         }
+        digest = None;
     }
-    if names.is_empty() {
+    if assets.is_empty() {
         None
     } else {
-        Some(names)
+        Some(assets)
+    }
+}
+
+/// The string value of `"key": "value"` on this line, if it is there.
+fn json_string<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let rest = &line[line.find(key)?..];
+    let after = &rest[rest.find(':')? + 1..];
+    let tail = &after[after.find('"')? + 1..];
+    Some(&tail[..tail.find('"')?])
+}
+
+// --- local releases ----------------------------------------------------------
+//
+// `CDLVSM_LOCAL_RELEASES=<dir>` replaces GitHub with a directory laid out
+// like it: `<dir>/<owner>/<repo>/latest` (a tag), `<dir>/<owner>/<repo>/<tag>/
+// <asset>` and, optionally, `<asset>.sha256` beside it. It is how locally
+// staged packages (never published) and isolated exercises are installed; it
+// is not a registry, and nothing is fetched from the network while it is set.
+
+pub fn local_releases() -> Option<PathBuf> {
+    match std::env::var_os("CDLVSM_LOCAL_RELEASES") {
+        Some(v) if !v.is_empty() => Some(PathBuf::from(v)),
+        _ => None,
+    }
+}
+
+fn local_assets(dir: &Path) -> Option<Vec<Asset>> {
+    // A release directory that is not there is a release with no assets.
+    let mut assets: Vec<Asset> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.ends_with(".sha256"))
+        .map(|name| {
+            let sha256 = fs::read_to_string(dir.join(format!("{name}.sha256")))
+                .ok()
+                .and_then(|t| t.split_whitespace().next().map(str::to_ascii_lowercase));
+            Asset { name, sha256 }
+        })
+        .collect();
+    assets.sort_by(|a, b| a.name.cmp(&b.name));
+    Some(assets)
+}
+
+/// The assets of a release: the local release directory's when one is set,
+/// else GitHub's (`release_assets`).
+pub fn list_assets(repo: &str, tag: &str) -> Option<Vec<Asset>> {
+    match local_releases() {
+        Some(dir) => local_assets(&dir.join(repo).join(tag)),
+        None => release_assets(repo, tag),
+    }
+}
+
+/// The latest release tag: GitHub's, or the local release directory's.
+pub fn latest_release(repo: &str) -> Result<String> {
+    match local_releases() {
+        Some(dir) => {
+            let path = dir.join(repo).join("latest");
+            match fs::read_to_string(&path) {
+                Ok(t) if !t.trim().is_empty() => Ok(t.trim().to_string()),
+                _ => fail(format!(
+                    "no latest release of {repo} in the local releases ({} is missing)",
+                    path.display()
+                )),
+            }
+        }
+        None => latest_tag(repo),
+    }
+}
+
+/// Download `asset` of release `tag` into `dest`.
+pub fn fetch_asset(repo: &str, tag: &str, asset: &str, dest: &Path) -> Result<String> {
+    match local_releases() {
+        Some(dir) => {
+            let from = dir.join(repo).join(tag).join(asset);
+            fs::copy(&from, dest).map_err(|e| {
+                crate::error::CdlvsmError(format!("download failed: {}: {e}", from.display()))
+            })?;
+            Ok(from.display().to_string())
+        }
+        None => {
+            let url = format!("https://github.com/{repo}/releases/download/{tag}/{asset}");
+            eprintln!("Downloading {url}...");
+            download(&url, dest)?;
+            Ok(url)
+        }
+    }
+}
+
+/// The sha256 of a file, through coreutils' `sha256sum`.
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let out = Command::new("sha256sum")
+        .arg(path)
+        .output()
+        .map_err(|e| crate::error::CdlvsmError(format!("failed to run sha256sum: {e}")))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    match text.split_whitespace().next() {
+        Some(hash) if out.status.success() && hash.len() == 64 => Ok(hash.to_string()),
+        _ => fail(format!("could not hash {}", path.display())),
     }
 }
 

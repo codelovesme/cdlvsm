@@ -1,149 +1,57 @@
-//! Package registry: the known first-party packages and how each installs.
+//! Installing, upgrading and removing packages, with their dependencies.
 //!
-//! Only `install`/`uninstall`/`list` consult this. Dispatch (see main.rs) is
-//! purely filesystem-based and never touches this enum — so an installed
-//! package dispatches fine even if a future cdlvsm doesn't know its name.
+//! Every changing command runs under one lock on the prefix
+//! (`packages/.lock`), so concurrent invocations take turns and each plans
+//! against what the previous one left. A command then:
+//!
+//! 1. plans (resolve.rs): every release it needs is downloaded into
+//!    `packages/.staging/`, checked against its published or pinned sha256
+//!    and unpacked, and every constraint checked — before anything installed
+//!    changes;
+//! 2. checks shims it would write are its own and the operating-system
+//!    capabilities the new packages declare (installing the few it knows,
+//!    as before — the one side effect cdlvsm cannot take back);
+//! 3. activates the packages in dependency order, the requested one last:
+//!    each version directory appears by rename, `current` and shims move by
+//!    rename, metadata is written whole. A failure stops there: packages
+//!    already activated are complete installs that nothing yet relies on,
+//!    and the requested package keeps its previous version.
+//!
+//! An interrupted run leaves at most a staging directory and a
+//! `.cdlvsm-old-<tag>` beside a version being replaced; the next run, once
+//! it holds the lock, removes the first and restores or drops the second.
+//!
+//! Dispatch (main.rs) never consults any of this: it execs
+//! `packages/<pkg>/current/<pkg>`.
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::catalog::{self, Source};
 use crate::download::{
-    download, extract, find_stage, latest_tag, make_executable, mktemp, need, platform,
-    release_assets, TmpGuard,
+    extract, fetch_asset, find_stage, latest_release, list_assets, local_releases, make_executable,
+    need, platform, sha256_file,
 };
-use crate::error::{fail, Result};
+use crate::error::{fail, CdlvsmError, Result};
+use crate::manifest::{self, Bind, PackageInfo};
 use crate::paths;
-
-const CODE_REPO: &str = "codelovesme/code";
-const EUGLENA_REPO: &str = "codelovesme/euglena-cli";
-const IDE_REPO: &str = "codelovesme/ide";
-const CONSOLE_REPO: &str = "codelovesme/console";
-const MIKE_DESKTOP_REPO: &str = "codelovesme/mike-desktop";
-/// One codelovesme web application in a desktop window of its own — one
-/// repository, one release asset per application (`todo-…`, `home-…`).
-const DESKTOP_APPS_REPO: &str = "codelovesme/desktop-apps";
-
-#[derive(Clone, Copy)]
-pub enum Package {
-    Code,
-    Euglena,
-    Ide,
-    Console,
-    Mike,
-    MikeDesktop,
-    Todo,
-    Home,
-}
-
-impl Package {
-    pub fn parse(name: &str) -> Option<Package> {
-        match name {
-            "code" => Some(Package::Code),
-            "euglena" => Some(Package::Euglena),
-            "ide" => Some(Package::Ide),
-            "console" => Some(Package::Console),
-            "mike" => Some(Package::Mike),
-            "mike-desktop" => Some(Package::MikeDesktop),
-            "todo" => Some(Package::Todo),
-            "home" => Some(Package::Home),
-            _ => None,
-        }
-    }
-
-    pub fn install(self, opts: &InstallOpts) -> Result<()> {
-        match self {
-            Package::Code => install_code(opts),
-            Package::Euglena => install_euglena(opts),
-            Package::Ide => install_ide(opts),
-            Package::Console => install_console(opts),
-            Package::Mike => install_mike(opts, "mike"),
-            Package::MikeDesktop => install_mike(opts, "mike-desktop"),
-            Package::Todo => install_desktop_app(opts, "todo", "CDLVSM_TODO_VERSION"),
-            Package::Home => install_desktop_app(opts, "home", "CDLVSM_HOME_VERSION"),
-        }
-    }
-
-    /// Default install settings for a package whose `.cdlvsm` metadata is
-    /// missing (installed by an older cdlvsm): the SDK tier, no bare link.
-    /// `upgrade` falls back to these with a warning rather than failing.
-    fn default_meta(self) -> InstallMeta {
-        match self {
-            Package::Code => InstallMeta {
-                pkg: "code".into(),
-                repo: CODE_REPO.into(),
-                asset_base: "code-sdk".into(),
-                env_var: "CDLVSM_CODE_VERSION".into(),
-                label: Some("sdk".into()),
-                link: false,
-                desktop: true,
-            },
-            Package::Euglena => InstallMeta {
-                pkg: "euglena".into(),
-                repo: EUGLENA_REPO.into(),
-                asset_base: "euglena".into(),
-                env_var: "CDLVSM_EUGLENA_VERSION".into(),
-                label: None,
-                link: false,
-                desktop: true,
-            },
-            Package::Ide => InstallMeta {
-                pkg: "ide".into(),
-                repo: IDE_REPO.into(),
-                asset_base: "ide".into(),
-                env_var: "CDLVSM_IDE_VERSION".into(),
-                label: None,
-                link: false,
-                desktop: true,
-            },
-            Package::Console => InstallMeta {
-                pkg: "console".into(),
-                repo: CONSOLE_REPO.into(),
-                asset_base: "console".into(),
-                env_var: "CDLVSM_CONSOLE_VERSION".into(),
-                label: None,
-                link: false,
-                desktop: true,
-            },
-            Package::Mike | Package::MikeDesktop => InstallMeta {
-                pkg: (if matches!(self, Package::Mike) {
-                    "mike"
-                } else {
-                    "mike-desktop"
-                })
-                .into(),
-                repo: MIKE_DESKTOP_REPO.into(),
-                asset_base: "mike-desktop".into(),
-                env_var: "CDLVSM_MIKE_DESKTOP_VERSION".into(),
-                label: None,
-                link: false,
-                desktop: true,
-            },
-            Package::Todo | Package::Home => {
-                let pkg = if matches!(self, Package::Todo) {
-                    "todo"
-                } else {
-                    "home"
-                };
-                InstallMeta {
-                    pkg: pkg.into(),
-                    repo: DESKTOP_APPS_REPO.into(),
-                    asset_base: pkg.into(),
-                    env_var: format!("CDLVSM_{}_VERSION", pkg.to_uppercase()),
-                    label: None,
-                    link: false,
-                    desktop: true,
-                }
-            }
-        }
-    }
-}
+use crate::resolve::{self, Action, Plan, Request, Step, World};
+use crate::service;
+use crate::state::{self, Edge, InstallMeta};
 
 pub struct InstallOpts {
     pub tier: Tier,
     pub link: bool,
     /// An app gets an entry in the desktop's launcher (see desktop.rs).
     pub desktop: bool,
+    /// Optional features to enable (`--with`).
+    pub features: Vec<String>,
+    /// Register a service package's user unit (`--no-service` turns it off).
+    pub service: bool,
+    /// Plan and stage, print the plan, change nothing (`--dry-run`).
+    pub dry_run: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -161,306 +69,929 @@ impl Tier {
     }
 }
 
-/// How a package was installed, recorded in the `.cdlvsm` metadata file so
-/// `upgrade` can reuse the exact settings (a `--runtime` install must not be
-/// silently reset to SDK). Written by `install_release` on every successful
-/// install/upgrade; read by `upgrade`.
-#[derive(Clone)]
-struct InstallMeta {
-    pkg: String,
-    repo: String,
+// --- the lock and recovery ---------------------------------------------------
+
+pub struct Lock(#[allow(dead_code)] fs::File);
+
+pub fn lock() -> Result<Lock> {
+    let root = paths::packages_root();
+    fs::create_dir_all(&root).map_err(|e| CdlvsmError(format!("mkdir {}: {e}", root.display())))?;
+    let path = root.join(".lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| CdlvsmError(format!("open {}: {e}", path.display())))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            eprintln!("Waiting for another cdlvsm install/upgrade/uninstall to finish...");
+            file.lock()
+                .map_err(|e| CdlvsmError(format!("lock {}: {e}", path.display())))?;
+        }
+        Err(fs::TryLockError::Error(e)) => {
+            return fail(format!("lock {}: {e}", path.display()));
+        }
+    }
+    recover();
+    Ok(Lock(file))
+}
+
+/// Clean up after a run that did not finish (it cannot still be running: we
+/// hold the lock).
+fn recover() {
+    for entry in fs::read_dir(paths::bin_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        // Only a half-swapped shim of ours: a symlink into the packages.
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let ours = fs::read_link(entry.path()).is_ok_and(|t| t.starts_with(paths::packages_root()));
+        if name.starts_with('.') && name.contains(".tmp-") && ours {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    let root = paths::packages_root();
+    let staging = root.join(".staging");
+    if fs::read_dir(&staging)
+        .map(|mut d| d.next().is_some())
+        .unwrap_or(false)
+    {
+        eprintln!("note: removing downloads left by an interrupted cdlvsm run");
+    }
+    rm_rf(&staging);
+    for pkg in state::installed_names() {
+        let dir = paths::package_dir(&pkg);
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(tag) = name.strip_prefix(".cdlvsm-old-") {
+                let version = dir.join(tag);
+                if version.exists() {
+                    rm_rf(&entry.path());
+                } else if fs::rename(entry.path(), &version).is_ok() {
+                    eprintln!("note: restored {pkg} {tag}, which an interrupted run was replacing");
+                }
+            } else if name.starts_with(".current.tmp-") || name.starts_with("..cdlvsm.tmp-") {
+                rm_rf(&entry.path());
+            }
+        }
+    }
+}
+
+// --- the real world: the prefix, and releases staged from GitHub ------------
+
+/// How the requested package's release is chosen and recorded.
+struct RootSettings {
+    name: String,
     asset_base: String,
-    env_var: String,
     label: Option<String>,
     link: bool,
     desktop: bool,
+    features: Vec<String>,
+    service: bool,
 }
 
-impl InstallMeta {
-    fn from_spec(spec: &ReleaseSpec) -> InstallMeta {
-        InstallMeta {
-            pkg: spec.pkg.to_string(),
-            repo: spec.repo.to_string(),
-            asset_base: spec.asset_base.to_string(),
-            env_var: spec.env_var.to_string(),
-            label: spec.label.map(str::to_string),
-            link: spec.link,
-            desktop: spec.desktop,
+struct Staged {
+    tree: PathBuf,
+    /// The archive's base name had the requested tier in it.
+    tiered: bool,
+}
+
+struct Real {
+    root: RootSettings,
+    staging: PathBuf,
+    staged: BTreeMap<(String, String), Staged>,
+}
+
+impl Real {
+    fn new(root: RootSettings) -> Result<Real> {
+        let staging = paths::packages_root()
+            .join(".staging")
+            .join(std::process::id().to_string());
+        rm_rf(&staging);
+        fs::create_dir_all(&staging)
+            .map_err(|e| CdlvsmError(format!("mkdir {}: {e}", staging.display())))?;
+        Ok(Real {
+            root,
+            staging,
+            staged: BTreeMap::new(),
+        })
+    }
+
+    fn asset_settings(&self, src: &Source) -> (String, Option<String>) {
+        if src.name == self.root.name {
+            return (self.root.asset_base.clone(), self.root.label.clone());
+        }
+        match state::read_meta(&src.name).ok().flatten() {
+            Some(m) => (m.asset_base, m.label),
+            None => {
+                let d = InstallMeta::defaults(src);
+                (d.asset_base, d.label)
+            }
         }
     }
 }
 
-/// Read the `.cdlvsm` metadata file for `pkg`. `Ok(None)` when the file is
-/// absent (an install by an older cdlvsm); `Err` only on a genuinely
-/// unreadable file.
-fn read_meta(pkg: &str) -> Result<Option<InstallMeta>> {
-    let path = paths::metadata_path(pkg);
-    let body = match fs::read_to_string(&path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
+impl Drop for Real {
+    fn drop(&mut self) {
+        rm_rf(&self.staging);
+    }
+}
+
+impl World for Real {
+    fn source(&self, name: &str) -> Option<Source> {
+        catalog::source(name)
+    }
+    fn active(&self, name: &str) -> Option<String> {
+        state::active(name)
+    }
+    fn versions(&self, name: &str) -> Vec<String> {
+        state::versions(name)
+    }
+    fn edges_of(&self, name: &str) -> Vec<Edge> {
+        state::edges_of(name)
+    }
+    fn dependents(&self, name: &str) -> Vec<Edge> {
+        state::dependents(name)
+    }
+    fn features_of(&self, name: &str) -> Vec<String> {
+        state::read_meta(name)
+            .ok()
+            .flatten()
+            .map(|m| m.features)
+            .unwrap_or_default()
+    }
+    fn env_pin(&self, src: &Source) -> Option<String> {
+        std::env::var(&src.env_var).ok().filter(|v| !v.is_empty())
+    }
+    fn latest(&mut self, src: &Source) -> Result<String> {
+        eprintln!("Fetching latest release info for {}...", src.name);
+        latest_release(&src.repo)
+    }
+    fn installed_info(&self, name: &str, tag: &str) -> Result<PackageInfo> {
+        state::info_of(name, &paths::package_dir(name).join(tag))
+    }
+
+    fn stage(&mut self, src: &Source, tag: &str, pinned: Option<&str>) -> Result<PackageInfo> {
+        let (asset_base, label) = self.asset_settings(src);
+        let (asset, tiered, published) = resolve_asset(&src.repo, &src.name, &asset_base, tag)?;
+        if !tiered {
+            if let Some(l) = &label {
+                eprintln!(
+                    "note: {} {tag} has no separate '{l}' build; using the single {} release asset.",
+                    src.name, src.name
+                );
+            }
+        }
+        let work = self.staging.join(format!("{}-{tag}", src.name));
+        rm_rf(&work);
+        fs::create_dir_all(&work)
+            .map_err(|e| CdlvsmError(format!("mkdir {}: {e}", work.display())))?;
+        let tarball = work.join(&asset);
+        let from = fetch_asset(&src.repo, tag, &asset, &tarball).map_err(|e| {
+            CdlvsmError(format!("{} {tag}: {}; nothing was changed", src.name, e.0))
+        })?;
+        let actual = sha256_file(&tarball)?;
+        for (what, expected) in [("published", published.as_deref()), ("pinned", pinned)] {
+            if let Some(expected) = expected {
+                if actual != expected {
+                    return fail(format!(
+                        "{asset} does not match its {what} sha256 (expected {expected}, got {actual}); \
+                         nothing was changed. Source: {from}"
+                    ));
+                }
+            }
+        }
+        if published.is_none() && pinned.is_none() {
+            eprintln!("note: {asset} has no published sha256; its integrity was not verified");
+        }
+        let unpacked = work.join("unpacked");
+        fs::create_dir_all(&unpacked)
+            .map_err(|e| CdlvsmError(format!("mkdir {}: {e}", unpacked.display())))?;
+        extract(&tarball, &unpacked)?;
+        let tree = find_stage(&unpacked, asset.trim_end_matches(".tar.gz"), &src.name)
+            .or_else(|_| find_stage(&unpacked, asset.trim_end_matches(".tar.gz"), &asset_base))?;
+        let bin = tree.join(&src.name);
+        if !bin.exists() {
             return fail(format!(
-                "could not read install metadata {}: {e}",
-                path.display()
-            ))
+                "unexpected archive layout — no '{}' binary in {}",
+                src.name,
+                tree.display()
+            ));
+        }
+        // Don't trust the tarball to preserve the exec bit — exec() fails without it.
+        make_executable(&bin)?;
+        let info = match fs::read_to_string(tree.join(manifest::FILE)) {
+            Ok(text) => manifest::parse(&text)
+                .map_err(|e| CdlvsmError(format!("{} {tag}: {}: {e}", src.name, manifest::FILE)))?,
+            Err(_) => match src.fallback() {
+                Some(info) => info,
+                None => {
+                    return fail(format!(
+                        "{} {tag} carries no {} (required for this package); nothing was changed",
+                        src.name,
+                        manifest::FILE
+                    ))
+                }
+            },
+        };
+        if let Some(l) = &info.service {
+            if !tree.join(l).is_file() {
+                return fail(format!(
+                    "{} {tag} declares service launcher '{l}' but does not ship it",
+                    src.name
+                ));
+            }
+        }
+        self.staged
+            .insert((src.name.clone(), tag.to_string()), Staged { tree, tiered });
+        Ok(info)
+    }
+}
+
+/// Pick the release asset to download, with its published sha256.
+///
+/// Upstream asset naming isn't frozen: `code` shipped per-tier tarballs
+/// (`code-sdk-…`, `code-runtime-…`) through v0.4.1 and a single untiered
+/// `code-…` tarball from v0.5.0 on. So rather than trusting one constructed
+/// name, ask the release what it actually carries and take the first candidate
+/// it offers — tier-specific name first, then the plain `<pkg>` name.
+fn resolve_asset(
+    repo: &str,
+    pkg: &str,
+    asset_base: &str,
+    tag: &str,
+) -> Result<(String, bool, Option<String>)> {
+    let preferred = format!("{asset_base}-{tag}-x86_64-linux.tar.gz");
+    let plain = format!("{pkg}-{tag}-x86_64-linux.tar.gz");
+
+    // No listing (offline, rate-limited, private repo): assume the
+    // conventional name and let the download report the real failure.
+    let Some(assets) = list_assets(repo, tag) else {
+        return Ok((preferred, true, None));
+    };
+    if let Some(a) = assets.iter().find(|a| a.name == preferred) {
+        return Ok((preferred, true, a.sha256.clone()));
+    }
+    if let Some(a) = assets.iter().find(|a| a.name == plain) {
+        return Ok((plain, false, a.sha256.clone()));
+    }
+    let also = if plain == preferred {
+        String::new()
+    } else {
+        format!(" or '{plain}'")
+    };
+    let names: Vec<&str> = assets.iter().map(|a| a.name.as_str()).collect();
+    if names.is_empty() {
+        return fail(format!(
+            "release {tag} of {repo} has no assets (is {tag} released?); nothing was changed"
+        ));
+    }
+    fail(format!(
+        "release {tag} of {repo} has no asset named '{preferred}'{also}; nothing was changed.\n\
+         Available assets: {}",
+        names.join(", ")
+    ))
+}
+
+fn check_platform(repo: &str) -> Result<()> {
+    need("tar")?;
+    need("sha256sum")?;
+    if local_releases().is_some() {
+        return Ok(());
+    }
+    need("curl")?;
+    let (os, arch) = platform();
+    if os != "Linux" || arch != "x86_64" {
+        return fail(format!(
+            "prebuilt binaries are only available for Linux x86_64 (detected: {os} {arch}).\n\
+             Build from source instead — see https://github.com/{repo}#building-from-source"
+        ));
+    }
+    Ok(())
+}
+
+/// A release tag: a non-empty version pin from `env_var`, else the latest.
+fn resolve_tag(env_var: &str, repo: &str) -> Result<String> {
+    match std::env::var(env_var) {
+        Ok(v) if !v.is_empty() => Ok(v),
+        _ => {
+            eprintln!("Fetching latest release info...");
+            latest_release(repo)
+        }
+    }
+}
+
+// --- install / upgrade --------------------------------------------------------
+
+pub fn install(name: &str, opts: &InstallOpts) -> Result<()> {
+    let Some(src) = catalog::source(name) else {
+        return fail(format!("unknown package '{name}'"));
+    };
+    check_platform(&src.repo)?;
+    let _lock = lock()?;
+    let tag = resolve_tag(&src.env_var, &src.repo)?;
+    let root = RootSettings {
+        name: name.to_string(),
+        asset_base: if src.tiered {
+            format!("{name}-{}", opts.tier.as_str())
+        } else {
+            src.asset_base.clone()
+        },
+        label: src.tiered.then(|| opts.tier.as_str().to_string()),
+        link: opts.link,
+        desktop: opts.desktop,
+        features: opts.features.clone(),
+        service: opts.service,
+    };
+    run_plan(&src, root, &tag, "Installed", opts.dry_run)
+}
+
+pub fn upgrade(name: &str) -> Result<()> {
+    let _lock = lock()?;
+    upgrade_locked(name)
+}
+
+/// Upgrade one package to its latest (or version-pin env var) release,
+/// reusing the recorded install settings from `.cdlvsm`. If the resolved tag
+/// equals the currently active version, the package is skipped with an
+/// "already up to date" note — no download.
+fn upgrade_locked(name: &str) -> Result<()> {
+    if !paths::package_dir(name).exists() {
+        if catalog::source(name).is_some() {
+            return fail(format!(
+                "'{name}' is not installed — run `cdlvsm install {name}` first."
+            ));
+        }
+        return fail(format!("unknown package '{name}'"));
+    }
+    let meta = match state::read_meta(name)? {
+        Some(m) => m,
+        None => match catalog::source(name) {
+            Some(src) => {
+                eprintln!(
+                    "warning: no install metadata for '{name}' (installed by an older cdlvsm); \
+                     assuming default settings"
+                );
+                InstallMeta::defaults(&src)
+            }
+            None => {
+                return fail(format!(
+                    "no install metadata for '{name}' — cannot determine how to upgrade"
+                ))
+            }
+        },
+    };
+    // A recorded source wins over the catalog for where releases come from,
+    // so an install keeps upgrading from where it was installed.
+    let src = match catalog::source(name) {
+        Some(mut s) => {
+            s.repo = meta.repo.clone();
+            s.env_var = meta.env_var.clone();
+            s
+        }
+        None => return fail(format!("unknown package '{name}'")),
+    };
+    check_platform(&src.repo)?;
+    let tag = resolve_tag(&meta.env_var, &meta.repo)?;
+    if let Some(cur) = state::active(name) {
+        if cur == tag {
+            println!("{name} is already up to date ({tag})");
+            // An app installed before cdlvsm made launcher entries gets one.
+            if meta.desktop {
+                if let Ok(Some(place)) =
+                    crate::desktop::register(name, &paths::package_dir(name).join(&cur))
+                {
+                    println!("In the applications menu: {}", place.display());
+                }
+            }
+            return Ok(());
+        }
+    }
+    let root = RootSettings {
+        name: name.to_string(),
+        asset_base: meta.asset_base.clone(),
+        label: meta.label.clone(),
+        link: meta.link,
+        desktop: meta.desktop,
+        features: meta.features.clone(),
+        service: meta.service,
+    };
+    run_plan(&src, root, &tag, "Upgraded", false)
+}
+
+/// Upgrade every installed package, dependents before what they depend on.
+/// Per-package errors are reported and skipped; the command fails (exit 1)
+/// if any package failed.
+pub fn upgrade_all() -> Result<()> {
+    let _lock = lock()?;
+    let names = state::installed_names();
+    if names.is_empty() {
+        println!("No cdlvsm-managed packages installed.");
+        return Ok(());
+    }
+    let world = Inspect;
+    let mut failed = 0;
+    for name in resolve::dependents_first(&world, &names) {
+        if let Err(e) = upgrade_locked(&name) {
+            eprintln!("error: {name}: {}", e.0);
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        return fail(format!("{failed} package(s) failed to upgrade"));
+    }
+    Ok(())
+}
+
+/// The installed state alone, for ordering.
+struct Inspect;
+impl World for Inspect {
+    fn source(&self, name: &str) -> Option<Source> {
+        catalog::source(name)
+    }
+    fn active(&self, name: &str) -> Option<String> {
+        state::active(name)
+    }
+    fn versions(&self, name: &str) -> Vec<String> {
+        state::versions(name)
+    }
+    fn edges_of(&self, name: &str) -> Vec<Edge> {
+        state::edges_of(name)
+    }
+    fn dependents(&self, name: &str) -> Vec<Edge> {
+        state::dependents(name)
+    }
+    fn features_of(&self, _: &str) -> Vec<String> {
+        Vec::new()
+    }
+    fn env_pin(&self, _: &Source) -> Option<String> {
+        None
+    }
+    fn latest(&mut self, src: &Source) -> Result<String> {
+        fail(format!("{}: not available while inspecting", src.name))
+    }
+    fn stage(&mut self, src: &Source, _: &str, _: Option<&str>) -> Result<PackageInfo> {
+        fail(format!("{}: not available while inspecting", src.name))
+    }
+    fn installed_info(&self, name: &str, tag: &str) -> Result<PackageInfo> {
+        state::info_of(name, &paths::package_dir(name).join(tag))
+    }
+}
+
+fn run_plan(src: &Source, root: RootSettings, tag: &str, verb: &str, dry_run: bool) -> Result<()> {
+    let features = root.features.clone();
+    let mut world = Real::new(root)?;
+    let plan = resolve::plan(
+        &mut world,
+        &Request {
+            name: src.name.clone(),
+            tag: tag.to_string(),
+            features,
+        },
+    )?;
+    let lines = plan.describe();
+    if dry_run || plan.steps.len() > 1 || lines.len() > plan.steps.len() {
+        eprintln!("Plan:");
+        for l in &lines {
+            eprintln!("  {l}");
+        }
+        for (cap, who) in plan.system() {
+            eprintln!("  system {cap} (for {})", who.join(", "));
+        }
+    }
+    if dry_run {
+        eprintln!("Dry run: nothing was changed.");
+        return Ok(());
+    }
+    apply(&plan, &world, verb)
+}
+
+/// The shim cdlvsm writes for `pkg` at `link` is its own, or absent.
+fn shim_is_ours(link: &Path, pkg: &str) -> bool {
+    let Ok(meta) = fs::symlink_metadata(link) else {
+        return true;
+    };
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(target) = fs::read_link(link) else {
+        return false;
+    };
+    let resolved = if target.is_absolute() {
+        target
+    } else {
+        link.parent().unwrap_or(Path::new(".")).join(target)
+    };
+    let pkg_dir = paths::package_dir(pkg);
+    if resolved.starts_with(&pkg_dir) {
+        return true;
+    }
+    let pkg_canon = fs::canonicalize(&pkg_dir).unwrap_or(pkg_dir);
+    fs::canonicalize(&resolved).is_ok_and(|r| r.starts_with(&pkg_canon))
+}
+
+fn shims_for(step: &Step, link: bool) -> Vec<PathBuf> {
+    let bin = paths::bin_dir();
+    let mut out = vec![bin.join(format!("cdlvsm-{}", step.name))];
+    if link {
+        out.push(bin.join(&step.name));
+    }
+    out
+}
+
+fn step_link(step: &Step, root: &RootSettings) -> bool {
+    if step.root {
+        root.link
+    } else {
+        state::read_meta(&step.name)
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.link)
+    }
+}
+
+fn apply(plan: &Plan, world: &Real, verb: &str) -> Result<()> {
+    // Nothing activates unless every shim is ours to write.
+    for step in plan.steps.iter().filter(|s| s.moves_active()) {
+        for shim in shims_for(step, step_link(step, &world.root)) {
+            if !shim_is_ours(&shim, &step.name) {
+                return fail(format!(
+                    "{} exists and was not created by cdlvsm; not replacing it. \
+                     Nothing was changed.{}",
+                    shim.display(),
+                    if shim.file_name() == Some(step.name.as_ref()) {
+                        " Install without --link to keep it."
+                    } else {
+                        ""
+                    }
+                ));
+            }
+        }
+    }
+    let system = plan.system();
+    if !system.is_empty() {
+        ensure_system(&system)?;
+    }
+
+    let mut done: Vec<String> = Vec::new();
+    let mut moved: Vec<String> = Vec::new();
+    let mut problems: Vec<String> = Vec::new();
+    for step in &plan.steps {
+        match activate(step, plan, world, verb) {
+            Ok(problem) => problems.extend(problem),
+            Err(e) => {
+                let root = plan.steps.last().map(|s| s.name.as_str()).unwrap_or("");
+                let kept = match state::active(root) {
+                    Some(t) if step.name != root => format!("; {root} stays at {t}."),
+                    None => format!("; {root} was not installed."),
+                    Some(_) => String::new(),
+                };
+                return fail(format!(
+                    "{}\nActivating {} {} failed. {}{kept}",
+                    e.0,
+                    step.name,
+                    step.tag,
+                    if done.is_empty() {
+                        "Nothing was activated".to_string()
+                    } else {
+                        format!("Already activated (complete, kept): {}", done.join(", "))
+                    },
+                ));
+            }
+        }
+        done.push(format!("{} {}", step.name, step.tag));
+        if step.moves_active() {
+            moved.push(step.name.clone());
+        }
+    }
+    run_dependency_hooks(&moved)?;
+    // Installed and active, but a service step after that did not work:
+    // say so, and fail, without pretending the installation did not happen.
+    if !problems.is_empty() {
+        return fail(problems.join("\n"));
+    }
+    Ok(())
+}
+
+/// Activate one planned step. `Ok(Some(problem))`: the package is active,
+/// but registering or restarting its service failed.
+fn activate(step: &Step, plan: &Plan, world: &Real, verb: &str) -> Result<Option<String>> {
+    let name = step.name.as_str();
+    let pkg_dir = paths::package_dir(name);
+    fs::create_dir_all(&pkg_dir)
+        .map_err(|e| CdlvsmError(format!("mkdir {}: {e}", pkg_dir.display())))?;
+    let dest = pkg_dir.join(&step.tag);
+    let edges: Vec<Edge> = plan
+        .edges
+        .iter()
+        .filter(|e| e.from == name && e.from_tag == step.tag)
+        .cloned()
+        .collect();
+
+    // A running service is restarted onto the new version afterwards.
+    let was_running = step.info.service.is_some()
+        && matches!(step.action, Action::Reinstall | Action::Switch { .. })
+        && state::active(name).is_some_and(|t| {
+            let dir = pkg_dir.join(t);
+            state::info_of(name, &dir)
+                .ok()
+                .and_then(|i| service::launcher(&dir, &i))
+                .is_some_and(|l| service::running(&l))
+        });
+
+    let staged = world.staged.get(&(name.to_string(), step.tag.clone()));
+    let tree = match (step.staged, staged) {
+        (true, Some(s)) => s.tree.clone(),
+        (true, None) => return fail(format!("{name} {} was not staged", step.tag)),
+        (false, _) => dest.clone(),
+    };
+    write_bindings(&tree, &edges)?;
+    if step.staged {
+        // The version directory appears whole, by rename.
+        let old = pkg_dir.join(format!(".cdlvsm-old-{}", step.tag));
+        rm_rf(&old);
+        let replacing = dest.exists();
+        if replacing {
+            fs::rename(&dest, &old)
+                .map_err(|e| CdlvsmError(format!("move {} aside: {e}", dest.display())))?;
+        }
+        if let Err(e) = fs::rename(&tree, &dest) {
+            if replacing {
+                let _ = fs::rename(&old, &dest);
+            }
+            return fail(format!(
+                "move {name} {} into {}: {e}",
+                step.tag,
+                pkg_dir.display()
+            ));
+        }
+        rm_rf(&old);
+    }
+
+    let mut meta = match state::read_meta(name)? {
+        Some(m) => m,
+        None => {
+            let src = catalog::source(name)
+                .ok_or_else(|| CdlvsmError(format!("unknown package '{name}'")))?;
+            let mut d = InstallMeta::defaults(&src);
+            // Brought in for another package: no menu entry, and an orphan
+            // once nothing needs it — unless it was already here.
+            d.explicit = step.root || state::active(name).is_some();
+            d.desktop = step.root && world.root.desktop;
+            d
         }
     };
-
-    let mut meta: Option<InstallMeta> = None;
-    for line in body.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (key, value) = match line.split_once('=') {
-            Some(kv) => kv,
-            None => continue, // tolerate malformed lines
+    if step.root {
+        let r = &world.root;
+        let src = catalog::source(name)
+            .ok_or_else(|| CdlvsmError(format!("unknown package '{name}'")))?;
+        meta.repo = if verb == "Upgraded" {
+            meta.repo
+        } else {
+            src.repo.clone()
         };
-        match key {
-            "pkg" => {
-                meta = Some(InstallMeta {
-                    pkg: value.to_string(),
-                    repo: String::new(),
-                    asset_base: String::new(),
-                    env_var: String::new(),
-                    label: None,
-                    link: false,
-                    desktop: true,
-                });
-            }
-            "repo" => {
-                if let Some(m) = meta.as_mut() {
-                    m.repo = value.to_string();
-                }
-            }
-            "asset_base" => {
-                if let Some(m) = meta.as_mut() {
-                    m.asset_base = value.to_string();
-                }
-            }
-            "env_var" => {
-                if let Some(m) = meta.as_mut() {
-                    m.env_var = value.to_string();
-                }
-            }
-            "label" => {
-                if !value.is_empty() {
-                    if let Some(m) = meta.as_mut() {
-                        m.label = Some(value.to_string());
-                    }
-                }
-            }
-            "link" => {
-                if let Some(m) = meta.as_mut() {
-                    m.link = value == "1";
-                }
-            }
-            "desktop" => {
-                if let Some(m) = meta.as_mut() {
-                    m.desktop = value != "0";
-                }
-            }
-            _ => {} // unknown keys are ignored (forward compatibility)
+        meta.env_var = if verb == "Upgraded" {
+            meta.env_var
+        } else {
+            src.env_var.clone()
+        };
+        meta.asset_base = r.asset_base.clone();
+        meta.label = r.label.clone();
+        meta.link = r.link;
+        meta.desktop = r.desktop;
+        meta.features = step.features.clone();
+        meta.service = r.service;
+        if verb != "Upgraded" {
+            meta.explicit = true;
         }
     }
 
-    match meta {
-        Some(m) if !m.pkg.is_empty() && !m.repo.is_empty() && !m.asset_base.is_empty() => {
-            Ok(Some(m))
+    if !step.moves_active() {
+        if !meta.auto_versions.contains(&step.tag) {
+            meta.auto_versions.push(step.tag.clone());
         }
-        _ => Ok(None), // present but unusable — treat as absent
+        state::write_meta(&meta)?;
+        eprintln!(
+            "Installed {name} {} beside the active {} (for {})",
+            step.tag,
+            state::active(name).unwrap_or_default(),
+            dependents_of_version(plan, name, &step.tag).join(", ")
+        );
+        return Ok(None);
     }
-}
 
-/// Write the `.cdlvsm` metadata file for `meta.pkg`.
-fn write_meta(meta: &InstallMeta) -> Result<()> {
-    let path = paths::metadata_path(&meta.pkg);
-    let mut body = format!(
-        "pkg={}\nrepo={}\nasset_base={}\nenv_var={}\n",
-        meta.pkg, meta.repo, meta.asset_base, meta.env_var
-    );
-    match &meta.label {
-        Some(label) => body.push_str(&format!("label={label}\n")),
-        None => body.push_str("label=\n"),
+    make_executable(&dest.join(name))?;
+    // Repoint `current` -> <tag>, by rename.
+    let tmp = pkg_dir.join(format!(".current.tmp-{}", std::process::id()));
+    rm_rf(&tmp);
+    symlink(Path::new(&step.tag), &tmp)?;
+    fs::rename(&tmp, paths::current_link(name))
+        .map_err(|e| CdlvsmError(format!("activate {name} {}: {e}", step.tag)))?;
+    // Version cdlvsm brought in beside another and that is now the active one.
+    meta.auto_versions.retain(|v| v != &step.tag);
+
+    // Shims. cdlvsm-<pkg> always; bare `<pkg>` only with --link. For `code`
+    // this opt-in avoids colliding with VS Code's own `code` CLI on Linux.
+    let bin = paths::bin_dir();
+    fs::create_dir_all(&bin).map_err(|e| CdlvsmError(format!("mkdir {}: {e}", bin.display())))?;
+    let target = paths::current_link(name).join(name);
+    for shim in shims_for(step, meta.link) {
+        swap_symlink(&target, &shim)?;
     }
-    body.push_str(&format!("link={}\n", if meta.link { 1 } else { 0 }));
-    body.push_str(&format!("desktop={}\n", if meta.desktop { 1 } else { 0 }));
-    fs::write(&path, body)
-        .map_err(|e| crate::error::CdlvsmError(format!("write {}: {e}", path.display())))
+    // Record how this package was *requested*, not how the asset lookup fell
+    // back this time, so `upgrade` keeps asking for the same tier.
+    state::write_meta(&meta)?;
+
+    let launcher_entry = if meta.desktop {
+        match crate::desktop::register(name, &dest) {
+            Ok(place) => place,
+            Err(e) => {
+                eprintln!(
+                    "note: {name} could not be added to the applications menu: {}",
+                    e.0
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    // A terminal that runs programs: terminal apps now open in it.
+    if crate::desktop::runs_programs(name, &dest) {
+        crate::desktop::refresh_terminal_apps(name);
+    }
+
+    let tiered = world
+        .staged
+        .get(&(name.to_string(), step.tag.clone()))
+        .map(|s| s.tiered)
+        .unwrap_or(true);
+    let label = if tiered { meta.label.clone() } else { None };
+    let label = label.map(|l| format!(" ({l})")).unwrap_or_default();
+    eprintln!();
+    match &step.action {
+        Action::Switch { from } if step.root && verb == "Upgraded" => {
+            eprintln!("Upgraded {name}{label} {from} -> {}", step.tag)
+        }
+        Action::Switch { from } if !step.root => eprintln!(
+            "Upgraded {name}{label} {from} -> {} (for {})",
+            step.tag,
+            dependents_of_version(plan, name, &step.tag).join(", ")
+        ),
+        _ => eprintln!("Installed {name}{label} {} -> {}", step.tag, dest.display()),
+    }
+    eprintln!("Shim: {}", bin.join(format!("cdlvsm-{name}")).display());
+    if meta.link {
+        eprintln!("Linked: {}", bin.join(name).display());
+    }
+    if let Some(place) = launcher_entry {
+        eprintln!("In the applications menu: {}", place.display());
+    }
+    if step.root {
+        path_hint(&bin);
+    }
+
+    if let Some(launcher) = service::launcher(&dest, &step.info) {
+        if meta.service {
+            if let Err(e) = service::register(name, &launcher, was_running) {
+                return Ok(Some(e.0));
+            }
+        } else {
+            eprintln!("note: {name}'s user service was not registered (--no-service).");
+        }
+    }
+    Ok(None)
 }
 
-/// One package's release-fetch parameters. The binary inside the tarball, the
-/// installed package dir, and the shim name are all `pkg`; `asset_base` is the
-/// tarball/stage-dir prefix (which for `code` carries a tier infix, e.g.
-/// `code-sdk`, and for `euglena` is just `euglena`). `env_var` is the
-/// version-pin env var recorded in the metadata file; `verb`/`old` shape the
-/// final message ("Installed …" vs "Upgraded … v0.2.0 -> v0.3.0").
-struct ReleaseSpec<'a> {
-    pkg: &'a str,
-    repo: &'a str,
-    asset_base: &'a str,
-    tag: &'a str,
-    label: Option<&'a str>,
-    link: bool,
-    desktop: bool,
-    env_var: &'a str,
-    verb: &'a str,
-    old: Option<&'a str>,
+fn dependents_of_version(plan: &Plan, name: &str, tag: &str) -> Vec<String> {
+    let mut who: Vec<String> = plan
+        .edges
+        .iter()
+        .filter(|e| e.to == name && e.resolved == tag)
+        .map(|e| e.from.clone())
+        .collect();
+    who.dedup();
+    who
 }
 
-fn install_code(opts: &InstallOpts) -> Result<()> {
-    let tier = opts.tier.as_str();
-    let tag = resolve_tag("CDLVSM_CODE_VERSION", CODE_REPO)?;
-    install_release(&ReleaseSpec {
-        pkg: "code",
-        repo: CODE_REPO,
-        asset_base: &format!("code-{tier}"),
-        tag: &tag,
-        label: Some(tier),
-        link: opts.link,
-        desktop: opts.desktop,
-        env_var: "CDLVSM_CODE_VERSION",
-        verb: "Installed",
-        old: None,
-    })
+/// `.cdlvsm-deps/<dep>` in a version directory: the dependency it was
+/// resolved to (the active one, or an exact version), plus the record.
+fn write_bindings(dir: &Path, edges: &[Edge]) -> Result<()> {
+    let deps = dir.join(state::DEPS_DIR);
+    rm_rf(&deps);
+    if !edges.is_empty() {
+        fs::create_dir_all(&deps)
+            .map_err(|e| CdlvsmError(format!("mkdir {}: {e}", deps.display())))?;
+        for e in edges {
+            symlink(
+                &state::binding_target(&e.to, e.bind, &e.resolved),
+                &deps.join(&e.to),
+            )?;
+        }
+    }
+    state::write_atomic(&dir.join(state::RESOLUTION), &state::resolution_text(edges))
 }
 
-fn install_euglena(opts: &InstallOpts) -> Result<()> {
-    let tag = resolve_tag("CDLVSM_EUGLENA_VERSION", EUGLENA_REPO)?;
-    install_release(&ReleaseSpec {
-        pkg: "euglena",
-        repo: EUGLENA_REPO,
-        asset_base: "euglena",
-        tag: &tag,
-        label: None,
-        link: opts.link,
-        desktop: opts.desktop,
-        env_var: "CDLVSM_EUGLENA_VERSION",
-        verb: "Installed",
-        old: None,
-    })?;
-    ensure_code_for_euglena()
-}
-
-/// The codelovesme IDE. Its release is a bundle, not a lone binary: a
-/// launcher (`ide`), the app's `main.code` and genes, and the modules beside
-/// them — run by the `code` interpreter, which is installed too if missing.
-fn install_ide(opts: &InstallOpts) -> Result<()> {
-    let tag = resolve_tag("CDLVSM_IDE_VERSION", IDE_REPO)?;
-    install_release(&ReleaseSpec {
-        pkg: "ide",
-        repo: IDE_REPO,
-        asset_base: "ide",
-        tag: &tag,
-        label: None,
-        link: opts.link,
-        desktop: opts.desktop,
-        env_var: "CDLVSM_IDE_VERSION",
-        verb: "Installed",
-        old: None,
-    })?;
-    if !paths::package_dir("code").exists() {
-        eprintln!();
-        eprintln!("ide runs on the `code` interpreter — installing it too...");
-        install_code(&InstallOpts {
-            tier: Tier::Sdk,
-            link: false,
-            desktop: false,
-        })?;
+/// `on-dependency-change` declarations of installed packages whose
+/// dependency's active version just moved, or that were just activated.
+fn run_dependency_hooks(moved: &[String]) -> Result<()> {
+    for pkg in state::installed_names() {
+        let Some(tag) = state::active(&pkg) else {
+            continue;
+        };
+        let Ok(info) = state::info_of(&pkg, &paths::package_dir(&pkg).join(&tag)) else {
+            continue;
+        };
+        for (dep, args) in &info.on_dependency_change {
+            if !(moved.contains(&pkg) || moved.contains(dep)) || state::active(dep).is_none() {
+                continue;
+            }
+            let bin = paths::dispatch_target(&pkg);
+            let args: Vec<String> = args
+                .iter()
+                .map(
+                    |a| match a.strip_prefix("{shim:").and_then(|r| r.strip_suffix('}')) {
+                        Some(d) => paths::bin_dir()
+                            .join(format!("cdlvsm-{d}"))
+                            .display()
+                            .to_string(),
+                        None => a.clone(),
+                    },
+                )
+                .collect();
+            let status = Command::new(&bin).args(&args).status().map_err(|e| {
+                CdlvsmError(format!(
+                    "failed to run '{} {}': {e}",
+                    bin.display(),
+                    args.join(" ")
+                ))
+            })?;
+            if !status.success() {
+                return fail(format!("'{} {}' failed", bin.display(), args.join(" ")));
+            }
+            // The one hook cdlvsm ships (euglena pointing at the code shim).
+            if args.first().map(String::as_str) == Some("code")
+                && args.get(1).map(String::as_str) == Some("set")
+            {
+                eprintln!("Configured {pkg} to use {}", args[2..].join(" "));
+            } else {
+                eprintln!("Ran {pkg} {} after {dep} changed", args.join(" "));
+            }
+        }
     }
     Ok(())
 }
 
-/// The codelovesme console: a terminal in a window of its own. Its release
-/// is a bundle too — a launcher (`console`), the program, and the modules
-/// beside it — built as a program, so it needs no `code` interpreter.
-fn install_console(opts: &InstallOpts) -> Result<()> {
-    let tag = resolve_tag("CDLVSM_CONSOLE_VERSION", CONSOLE_REPO)?;
-    install_release(&ReleaseSpec {
-        pkg: "console",
-        repo: CONSOLE_REPO,
-        asset_base: "console",
-        tag: &tag,
-        label: None,
-        link: opts.link,
-        desktop: opts.desktop,
-        env_var: "CDLVSM_CONSOLE_VERSION",
-        verb: "Installed",
-        old: None,
-    })?;
-    Ok(())
-}
+// --- operating-system capabilities ------------------------------------------
 
-/// Mike's Linux desktop companion is an interpreted Euglena bundle with its
-/// exact native modules beside it. Code is the only runtime dependency.
-fn install_mike(opts: &InstallOpts, pkg: &str) -> Result<()> {
-    let tag = resolve_tag("CDLVSM_MIKE_DESKTOP_VERSION", MIKE_DESKTOP_REPO)?;
-    ensure_mike_webkit()?;
-    if !paths::package_dir("code").exists() {
-        eprintln!();
-        eprintln!("Mike needs Code 2.12.1 or newer — installing it too...");
-        install_code(&InstallOpts {
-            tier: Tier::Sdk,
-            link: false,
-            desktop: false,
-        })?;
-    } else if !code_at_least_2_12_1() {
-        eprintln!("Mike needs Code 2.12.1 or newer — upgrading Code...");
-        upgrade("code")?;
+/// What the new packages declare under `system=`. Only these are known; an
+/// unknown capability is refused rather than assumed present.
+fn ensure_system(caps: &[(String, Vec<String>)]) -> Result<()> {
+    let has = |c: &str| caps.iter().find(|(cap, _)| cap == c);
+    for (cap, who) in caps {
+        if !matches!(cap.as_str(), "webkitgtk" | "document-portal" | "python3") {
+            return fail(format!(
+                "{} needs the system capability '{cap}', which this cdlvsm does not know how to \
+                 check; nothing was changed (try `cdlvsm update`)",
+                who.join(", ")
+            ));
+        }
     }
-    if !code_at_least_2_12_1() {
-        return fail("Mike needs Code 2.12.1 or newer; check CDLVSM_CODE_VERSION");
+    if let Some((_, who)) = has("python3") {
+        if !Path::new("/usr/bin/python3").exists() {
+            return fail(format!(
+                "{} needs Python 3 (/usr/bin/python3); install it with your distribution's \
+                 package manager. Nothing was changed.",
+                who.join(", ")
+            ));
+        }
     }
-    install_release(&ReleaseSpec {
-        pkg,
-        repo: MIKE_DESKTOP_REPO,
-        asset_base: "mike-desktop",
-        tag: &tag,
-        label: None,
-        link: opts.link,
-        desktop: opts.desktop,
-        env_var: "CDLVSM_MIKE_DESKTOP_VERSION",
-        verb: "Installed",
-        old: None,
-    })?;
+    let portal = has("document-portal");
+    if let Some((_, who)) = has("webkitgtk").or(portal) {
+        ensure_webkit(&who[0], portal.is_some())?;
+    }
     Ok(())
-}
-
-/// To Do or Home in a window of its own: the shared WebKit window from
-/// codelovesme/desktop-apps. It needs WebKitGTK and Python, nothing else —
-/// no Code runtime, no device pairing; the page talks to its server as it
-/// does in a browser.
-fn install_desktop_app(opts: &InstallOpts, pkg: &str, env_var: &str) -> Result<()> {
-    let tag = resolve_tag(env_var, DESKTOP_APPS_REPO)?;
-    ensure_webkit(pkg, false)?;
-    install_release(&ReleaseSpec {
-        pkg,
-        repo: DESKTOP_APPS_REPO,
-        asset_base: pkg,
-        tag: &tag,
-        label: None,
-        link: opts.link,
-        desktop: opts.desktop,
-        env_var,
-        verb: "Installed",
-        old: None,
-    })?;
-    Ok(())
-}
-
-/// Mike's focused window uses WebKitGTK and opens files by descriptor through
-/// the document portal. Install both through `cdlvsm install mike` on the two
-/// supported distro families so a fresh desktop needs no second command.
-fn ensure_mike_webkit() -> Result<()> {
-    ensure_webkit("mike", true)
 }
 
 /// WebKitGTK for a window app (and, for Mike, the document portal), from
 /// apt on Debian and Ubuntu — the two families these windows support.
 fn ensure_webkit(pkg: &str, portal: bool) -> Result<()> {
     let app = if pkg == "mike" { "Mike" } else { pkg };
-    if mike_webkit_available() && (!portal || mike_portal_available()) {
+    if webkit_available() && (!portal || portal_available()) {
         return Ok(());
+    }
+    let mut packages = vec!["python3-gi", "gir1.2-webkit2-4.1"];
+    if portal {
+        packages.extend(["xdg-desktop-portal", "xdg-desktop-portal-gtk"]);
+    }
+    if std::env::var("CDLVSM_NO_SYSTEM_INSTALL").as_deref() == Ok("1") {
+        return fail(format!(
+            "{app} needs {}, which are not installed (CDLVSM_NO_SYSTEM_INSTALL=1: not installing them). Nothing was changed.",
+            packages.join(", ")
+        ));
     }
     let release = fs::read_to_string("/etc/os-release").unwrap_or_default();
     let supported = release.lines().any(|line| {
@@ -477,10 +1008,6 @@ fn ensure_webkit(pkg: &str, portal: bool) -> Result<()> {
         .output()
         .map(|output| output.status.success() && output.stdout == b"0\n")
         .unwrap_or(false);
-    let mut packages = vec!["python3-gi", "gir1.2-webkit2-4.1"];
-    if portal {
-        packages.extend(["xdg-desktop-portal", "xdg-desktop-portal-gtk"]);
-    }
     eprintln!(
         "{app} needs WebKitGTK; installing {}...",
         packages.join(" and ")
@@ -508,12 +1035,12 @@ fn ensure_webkit(pkg: &str, portal: bool) -> Result<()> {
             .status()
     };
     match status {
-        Ok(done) if done.success() && mike_webkit_available() && (!portal || mike_portal_available()) => Ok(()),
+        Ok(done) if done.success() && webkit_available() && (!portal || portal_available()) => Ok(()),
         _ => fail(format!("{app} could not install WebKitGTK. On Debian or Ubuntu, install {}, then retry `cdlvsm install {pkg}`.", packages.join(", "))),
     }
 }
 
-fn mike_webkit_available() -> bool {
+fn webkit_available() -> bool {
     Command::new("/usr/bin/python3")
         .args(["-c", "import gi; gi.require_version('Gtk', '3.0'); gi.require_version('WebKit2', '4.1'); from gi.repository import Gtk, WebKit2"])
         .stdin(Stdio::null())
@@ -523,7 +1050,7 @@ fn mike_webkit_available() -> bool {
         .is_ok_and(|status| status.success())
 }
 
-fn mike_portal_available() -> bool {
+fn portal_available() -> bool {
     ["xdg-desktop-portal", "xdg-desktop-portal-gtk"]
         .into_iter()
         .all(|package| {
@@ -538,271 +1065,66 @@ fn mike_portal_available() -> bool {
         })
 }
 
-fn code_at_least_2_12_1() -> bool {
-    let Ok(target) = fs::read_link(paths::current_link("code")) else {
-        return false;
-    };
-    let tag = target.to_string_lossy();
-    let mut parts = tag.trim_start_matches('v').split('.');
-    let major = parts.next().and_then(|p| p.parse::<u64>().ok());
-    let minor = parts.next().and_then(|p| p.parse::<u64>().ok());
-    let patch = parts.next().and_then(|p| p.parse::<u64>().ok());
-    matches!((major, minor, patch), (Some(major), Some(minor), Some(patch)) if major > 2 || major == 2 && (minor > 12 || minor == 12 && patch >= 1))
-}
+// --- uninstall / autoremove ---------------------------------------------------
 
-/// euglena hard-depends on the `code` interpreter to run apps. Install it too
-/// if it isn't already, then point euglena at cdlvsm's `code` shim — so
-/// `cdlvsm install euglena` alone is enough and no manual `euglena code set`
-/// step is needed.
-///
-/// (Despite what `euglena code show` says about falling back to `cdlvsm-code`
-/// on PATH when unconfigured, `euglena run` does not actually pick that up —
-/// an explicit `code set` is required. So this isn't just a nicety, it's
-/// necessary for a fresh `install euglena` to work at all.)
-fn ensure_code_for_euglena() -> Result<()> {
-    if !paths::package_dir("code").exists() {
-        eprintln!();
-        eprintln!("euglena needs the `code` interpreter to run apps — installing it too...");
-        install_code(&InstallOpts {
-            tier: Tier::Sdk,
-            link: false,
-            desktop: false,
-        })?;
-    }
-    link_euglena_to_code()
-}
-
-/// Run `euglena code set <cdlvsm-code shim>`.
-///
-/// euglena-cli resolves and stores the *canonicalized* binary path at `code
-/// set` time rather than tracking the shim symlink live — so pointing it at
-/// the shim once is not enough to survive a later `cdlvsm upgrade code`.
-/// `upgrade` calls this again after every successful code upgrade (if
-/// euglena is installed) to keep it pointed at the current version.
-fn link_euglena_to_code() -> Result<()> {
-    let euglena_bin = paths::dispatch_target("euglena");
-    let code_shim = paths::bin_dir().join("cdlvsm-code");
-    let status = Command::new(&euglena_bin)
-        .args(["code", "set"])
-        .arg(&code_shim)
-        .status()
-        .map_err(|e| {
-            crate::error::CdlvsmError(format!(
-                "failed to run '{} code set': {e}",
-                euglena_bin.display()
-            ))
-        })?;
-    if !status.success() {
-        return fail(format!(
-            "'{} code set {}' failed",
-            euglena_bin.display(),
-            code_shim.display()
-        ));
-    }
-    eprintln!("Configured euglena to use {}", code_shim.display());
-    Ok(())
-}
-
-/// Resolve a release tag: a non-empty version pin from `env_var`, else the
-/// repo's latest GitHub release.
-fn resolve_tag(env_var: &str, repo: &str) -> Result<String> {
-    match std::env::var(env_var) {
-        Ok(v) if !v.is_empty() => Ok(v),
-        _ => {
-            eprintln!("Fetching latest release info...");
-            latest_tag(repo)
+/// Remove packages. Refused, with nothing removed, while a package outside
+/// the set still needs one of them; several names remove a set together,
+/// dependents first.
+pub fn uninstall(names: &[String]) -> Result<()> {
+    let _lock = lock()?;
+    for name in names {
+        if !paths::package_dir(name).exists() {
+            return fail(format!("'{name}' is not installed via cdlvsm."));
         }
     }
-}
-
-/// Shared download → extract → install → symlink path for every package.
-fn install_release(spec: &ReleaseSpec) -> Result<()> {
-    need("curl")?;
-    need("tar")?;
-
-    let (os, arch) = platform();
-    if os != "Linux" || arch != "x86_64" {
-        return fail(format!(
-            "prebuilt binaries are only available for Linux x86_64 (detected: {os} {arch}).\n\
-             Build from source instead — see https://github.com/{}#building-from-source",
-            spec.repo
-        ));
-    }
-
-    let (asset, tiered) = resolve_asset(spec)?;
-    let url = format!(
-        "https://github.com/{}/releases/download/{}/{asset}",
-        spec.repo, spec.tag
-    );
-
-    // When the tier-specific asset doesn't exist for this release, the single
-    // untiered build is what gets installed — say so, and don't label the
-    // result with a tier it doesn't have.
-    let label = if tiered { spec.label } else { None };
-    if !tiered {
-        if let Some(l) = spec.label {
-            eprintln!(
-                "note: {} {} has no separate '{l}' build; using the single {} release asset.",
-                spec.pkg, spec.tag, spec.pkg
-            );
-        }
-    }
-
-    let tmp = mktemp()?;
-    let _guard = TmpGuard(tmp.clone());
-    let tarball = tmp.join(&asset);
-    eprintln!("Downloading {url}...");
-    download(&url, &tarball)?;
-    extract(&tarball, &tmp)?;
-
-    // The tarball stages under a directory named after the asset (minus the
-    // `.tar.gz`) containing the package binary (named `pkg`).
-    let stage = find_stage(&tmp, asset.trim_end_matches(".tar.gz"), spec.pkg)?;
-    let src_bin = stage.join(spec.pkg);
-    if !src_bin.exists() {
-        return fail(format!(
-            "unexpected archive layout — no '{}' binary in {}",
-            spec.pkg,
-            stage.display()
-        ));
-    }
-
-    let dest = paths::package_dir(spec.pkg).join(spec.tag);
-    if dest.exists() {
-        rm_rf(&dest);
-    }
-    fs::create_dir_all(&dest)
-        .map_err(|e| crate::error::CdlvsmError(format!("mkdir {}: {e}", dest.display())))?;
-    // The whole stage, not just the binary: a package may be a bundle (the
-    // ide's launcher runs the program and modules shipped beside it), and
-    // for a lone binary the rest is only its README and LICENSE.
-    copy_dir(&stage, &dest)?;
-    let dest_bin = dest.join(spec.pkg);
-    // Don't trust the tarball to preserve the exec bit — exec() fails without it.
-    make_executable(&dest_bin)?;
-
-    // Repoint `current` -> <tag>.
-    let current = paths::current_link(spec.pkg);
-    let _ = fs::remove_file(&current);
-    symlink(Path::new(spec.tag), &current)?;
-
-    // Shims. cdlvsm-<pkg> always; bare `<pkg>` only with --link. For `code`
-    // this opt-in avoids colliding with VS Code's own `code` CLI on Linux;
-    // for other packages it's the same uniform rule (dispatch via
-    // `cdlvsm <pkg> …` never needs the bare name).
-    let bin = paths::bin_dir();
-    fs::create_dir_all(&bin)
-        .map_err(|e| crate::error::CdlvsmError(format!("mkdir {}: {e}", bin.display())))?;
-    let target = paths::current_link(spec.pkg).join(spec.pkg);
-    force_symlink(&target, &bin.join(format!("cdlvsm-{}", spec.pkg)))?;
-    if spec.link {
-        force_symlink(&target, &bin.join(spec.pkg))?;
-    }
-
-    // Record how this package was *requested*, not how `resolve_asset` fell
-    // back this time, so `upgrade` keeps asking for the same tier — if a later
-    // release brings tiered builds back, it picks them up again.
-    write_meta(&InstallMeta::from_spec(spec))?;
-
-    // An app, in the desktop's launcher (GNOME's search, Spotlight…).
-    let launcher = if spec.desktop {
-        match crate::desktop::register(spec.pkg, &dest) {
-            Ok(place) => place,
-            Err(e) => {
-                eprintln!(
-                    "note: {} could not be added to the applications menu: {}",
-                    spec.pkg, e.0
-                );
-                None
+    let mut blocked = Vec::new();
+    for name in names {
+        for e in state::dependents(name) {
+            if !names.contains(&e.from) {
+                blocked.push(e);
             }
         }
-    } else {
-        None
-    };
-    // A terminal that runs programs: terminal apps now open in it.
-    if crate::desktop::runs_programs(spec.pkg, &dest) {
-        crate::desktop::refresh_terminal_apps(spec.pkg);
     }
-
-    eprintln!();
-    match (spec.verb, spec.old) {
-        ("Upgraded", Some(old)) => match label {
-            Some(label) => eprintln!("Upgraded {} ({label}) {old} -> {}", spec.pkg, spec.tag),
-            None => eprintln!("Upgraded {} {old} -> {}", spec.pkg, spec.tag),
-        },
-        ("Upgraded", None) => match label {
-            Some(label) => eprintln!("Upgraded {} ({label}) -> {}", spec.pkg, spec.tag),
-            None => eprintln!("Upgraded {} -> {}", spec.pkg, spec.tag),
-        },
-        _ => match label {
-            Some(label) => eprintln!(
-                "Installed {} ({label}) {} -> {}",
-                spec.pkg,
-                spec.tag,
-                dest.display()
-            ),
-            None => eprintln!("Installed {} {} -> {}", spec.pkg, spec.tag, dest.display()),
-        },
+    if !blocked.is_empty() {
+        let mut msg = String::from("cannot uninstall: still needed by installed packages:");
+        for e in &blocked {
+            msg.push_str(&format!(
+                "\n  - {} (uses {} {})",
+                e.describe(),
+                e.to,
+                e.resolved
+            ));
+        }
+        let mut all: Vec<String> = blocked.iter().map(|e| e.from.clone()).collect();
+        all.sort();
+        all.dedup();
+        all.extend(names.iter().cloned());
+        msg.push_str(&format!(
+            "\nNothing was removed. Uninstall those first, or together: cdlvsm uninstall {}",
+            all.join(" ")
+        ));
+        return fail(msg);
     }
-    eprintln!(
-        "Shim: {}",
-        bin.join(format!("cdlvsm-{}", spec.pkg)).display()
-    );
-    if spec.link {
-        eprintln!("Linked: {}", bin.join(spec.pkg).display());
+    for name in resolve::dependents_first(&Inspect, names) {
+        remove_package(&name);
     }
-    if let Some(place) = launcher {
-        eprintln!("In the applications menu: {}", place.display());
-    }
-    path_hint(&bin);
+    report_orphans();
     Ok(())
 }
 
-/// Pick the release asset to download.
-///
-/// Upstream asset naming isn't frozen: `code` shipped per-tier tarballs
-/// (`code-sdk-…`, `code-runtime-…`) through v0.4.1 and a single untiered
-/// `code-…` tarball from v0.5.0 on. So rather than trusting one constructed
-/// name, ask the release what it actually carries and take the first candidate
-/// it offers — tier-specific name first, then the plain `<pkg>` name.
-///
-/// Returns the asset file name and whether it was the tier-specific one.
-fn resolve_asset(spec: &ReleaseSpec) -> Result<(String, bool)> {
-    let preferred = format!("{}-{}-x86_64-linux.tar.gz", spec.asset_base, spec.tag);
-    let plain = format!("{}-{}-x86_64-linux.tar.gz", spec.pkg, spec.tag);
-
-    // No listing (offline, rate-limited, private repo): assume the
-    // conventional name and let `download` report the real failure.
-    let assets = match release_assets(spec.repo, spec.tag) {
-        Some(a) => a,
-        None => return Ok((preferred, true)),
-    };
-
-    if assets.contains(&preferred) {
-        return Ok((preferred, true));
-    }
-    if plain != preferred && assets.contains(&plain) {
-        return Ok((plain, false));
-    }
-
-    let also = if plain == preferred {
-        String::new()
-    } else {
-        format!(" or '{plain}'")
-    };
-    fail(format!(
-        "release {} of {} has no asset named '{preferred}'{also}.\n\
-         Available assets: {}",
-        spec.tag,
-        spec.repo,
-        assets.join(", ")
-    ))
-}
-
-pub fn uninstall(name: &str) -> Result<()> {
+fn remove_package(name: &str) {
     let pkg_dir = paths::package_dir(name);
-    if !pkg_dir.exists() {
-        return fail(format!("'{name}' is not installed via cdlvsm."));
+    if let Some(tag) = state::active(name) {
+        let dir = pkg_dir.join(&tag);
+        if let Some(launcher) = state::info_of(name, &dir)
+            .ok()
+            .and_then(|i| service::launcher(&dir, &i))
+        {
+            service::unregister(name, &launcher);
+            eprintln!(
+                "note: {name}'s own configuration and state (e.g. ~/.config/{name}, ~/.local/state/{name}) are kept."
+            );
+        }
     }
 
     // Only remove a shim that is a symlink whose target resolves back inside
@@ -812,24 +1134,10 @@ pub fn uninstall(name: &str) -> Result<()> {
     let bin = paths::bin_dir();
     for shim in [format!("cdlvsm-{name}"), name.to_string()] {
         let candidate = bin.join(&shim);
-        if let Ok(meta) = fs::symlink_metadata(&candidate) {
-            if meta.file_type().is_symlink() {
-                if let Ok(target) = fs::read_link(&candidate) {
-                    let resolved = if target.is_absolute() {
-                        target
-                    } else {
-                        bin.join(target)
-                    };
-                    // Canonicalize the package dir for a robust prefix check;
-                    // fall back to the raw path if canonicalize fails.
-                    let pkg_canon = fs::canonicalize(&pkg_dir).unwrap_or_else(|_| pkg_dir.clone());
-                    let resolved_canon =
-                        fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
-                    if resolved_canon.starts_with(&pkg_canon) {
-                        let _ = fs::remove_file(&candidate);
-                    }
-                }
-            }
+        if fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink())
+            && shim_is_ours(&candidate, name)
+        {
+            let _ = fs::remove_file(&candidate);
         }
     }
 
@@ -841,161 +1149,152 @@ pub fn uninstall(name: &str) -> Result<()> {
         crate::desktop::refresh_terminal_apps(name);
     }
     println!("Uninstalled {name}.");
-    Ok(())
 }
 
-/// Upgrade one package to its latest (or version-pin env var) release,
-/// reusing the recorded install settings from `.cdlvsm`. If the resolved tag
-/// equals the currently active version, the package is skipped with an
-/// "already up to date" note — no download.
-pub fn upgrade(name: &str) -> Result<()> {
-    let pkg_dir = paths::package_dir(name);
-    if !pkg_dir.exists() {
-        if Package::parse(name).is_some() {
-            return fail(format!(
-                "'{name}' is not installed — run `cdlvsm install {name}` first."
-            ));
+/// Packages cdlvsm installed for others that nothing needs any more, and
+/// side-by-side versions no exact binding uses.
+fn orphans() -> (Vec<String>, Vec<(String, String)>) {
+    let mut pkgs = Vec::new();
+    let mut versions = Vec::new();
+    for name in state::installed_names() {
+        let Some(meta) = state::read_meta(&name).ok().flatten() else {
+            continue;
+        };
+        let deps = state::dependents(&name);
+        if !meta.explicit && deps.is_empty() {
+            pkgs.push(name.clone());
+            continue;
         }
-        return fail(format!("unknown package '{name}'"));
-    }
-
-    // Current version from the `current` symlink. A broken/missing symlink is
-    // tolerated: the upgrade proceeds with `old = None` and self-heals.
-    let current = match fs::read_link(paths::current_link(name)) {
-        Ok(t) => Some(t.to_string_lossy().into_owned()),
-        Err(_) => None,
-    };
-
-    // Install settings: recorded metadata, else (for packages this cdlvsm
-    // knows) the enum defaults with a warning.
-    let meta = match read_meta(name)? {
-        Some(m) => m,
-        None => match Package::parse(name) {
-            Some(pkg) => {
-                eprintln!(
-                    "warning: no install metadata for '{name}' (installed by an older cdlvsm); \
-                     assuming default settings"
-                );
-                pkg.default_meta()
+        let active = state::active(&name);
+        for v in &meta.auto_versions {
+            let used = deps
+                .iter()
+                .any(|e| e.bind == Bind::Exact && &e.resolved == v);
+            if !used && active.as_deref() != Some(v) && paths::package_dir(&name).join(v).exists() {
+                versions.push((name.clone(), v.clone()));
             }
-            None => {
-                return fail(format!(
-                    "no install metadata for '{name}' — cannot determine how to upgrade"
-                ))
-            }
-        },
-    };
-
-    let tag = resolve_tag(&meta.env_var, &meta.repo)?;
-    if let Some(cur) = &current {
-        if *cur == tag {
-            println!("{name} is already up to date ({tag})");
-            // An app installed before cdlvsm made launcher entries gets one.
-            if meta.desktop {
-                if let Ok(Some(place)) =
-                    crate::desktop::register(name, &paths::package_dir(name).join(cur))
-                {
-                    println!("In the applications menu: {}", place.display());
-                }
-            }
-            return Ok(());
         }
     }
+    (pkgs, versions)
+}
 
-    install_release(&ReleaseSpec {
-        pkg: &meta.pkg,
-        repo: &meta.repo,
-        asset_base: &meta.asset_base,
-        tag: &tag,
-        label: meta.label.as_deref(),
-        link: meta.link,
-        desktop: meta.desktop,
-        env_var: &meta.env_var,
-        verb: "Upgraded",
-        old: current.as_deref(),
-    })?;
+fn report_orphans() {
+    let (pkgs, versions) = orphans();
+    if pkgs.is_empty() && versions.is_empty() {
+        return;
+    }
+    let mut what: Vec<String> = pkgs;
+    what.extend(versions.iter().map(|(p, v)| format!("{p} {v}")));
+    eprintln!(
+        "note: installed automatically and no longer needed: {}. Remove with `cdlvsm autoremove`.",
+        what.join(", ")
+    );
+}
 
-    // Keep euglena's stored code path current — see `link_euglena_to_code`.
-    if name == "code" && paths::package_dir("euglena").exists() {
-        link_euglena_to_code()?;
+pub fn autoremove() -> Result<()> {
+    let _lock = lock()?;
+    let mut removed = 0;
+    // Removing an orphan can orphan what it needed: repeat until none.
+    for _ in 0..resolve::MAX_PACKAGES {
+        let (pkgs, versions) = orphans();
+        if pkgs.is_empty() && versions.is_empty() {
+            break;
+        }
+        for name in resolve::dependents_first(&Inspect, &pkgs) {
+            remove_package(&name);
+            removed += 1;
+        }
+        for (name, v) in versions {
+            rm_rf(&paths::package_dir(&name).join(&v));
+            if let Some(mut meta) = state::read_meta(&name)? {
+                meta.auto_versions.retain(|x| x != &v);
+                state::write_meta(&meta)?;
+            }
+            println!("Removed {name} {v} (installed beside the active version; no longer used).");
+            removed += 1;
+        }
+    }
+    if removed == 0 {
+        println!("Nothing to remove.");
     }
     Ok(())
 }
 
-/// Upgrade every installed package. Per-package errors are reported and
-/// skipped; the command fails (exit 1) if any package failed.
-pub fn upgrade_all() -> Result<()> {
-    let root = paths::packages_root();
-    let entries = match fs::read_dir(&root) {
-        Ok(e) => e,
-        Err(_) => {
-            println!("No cdlvsm-managed packages installed.");
-            return Ok(());
-        }
-    };
-
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-
-    if names.is_empty() {
-        println!("No cdlvsm-managed packages installed.");
-        return Ok(());
-    }
-
-    let mut failed = 0;
-    for name in &names {
-        if let Err(e) = upgrade(name) {
-            eprintln!("error: {name}: {}", e.0);
-            failed += 1;
-        }
-    }
-    if failed > 0 {
-        return fail(format!("{failed} package(s) failed to upgrade"));
-    }
-    Ok(())
-}
+// --- list / service -------------------------------------------------------------
 
 pub fn list() -> Result<()> {
-    let root = paths::packages_root();
-    let entries = match fs::read_dir(&root) {
-        Ok(e) => e,
-        Err(_) => {
-            println!("No cdlvsm-managed packages installed.");
-            return Ok(());
-        }
-    };
-
-    let mut any = false;
-    let mut rows: Vec<(String, String)> = Vec::new();
-    for entry in entries.flatten() {
-        let pkg = entry.file_name().to_string_lossy().into_owned();
-        let current = paths::current_link(&pkg);
-        // Tolerate corrupted state: skip a package dir with no/broken current.
-        if let Ok(target) = fs::read_link(&current) {
-            let version = target.to_string_lossy().into_owned();
-            rows.push((pkg, version));
-            any = true;
-        }
-    }
-
-    if !any {
-        println!("No cdlvsm-managed packages installed.");
-        return Ok(());
-    }
-
-    rows.sort();
+    let mut rows: Vec<String> = Vec::new();
     let bin = paths::bin_dir();
-    for (pkg, version) in rows {
-        println!(
+    for pkg in state::installed_names() {
+        // Tolerate corrupted state: skip a package dir with no/broken current.
+        let Ok(target) = fs::read_link(paths::current_link(&pkg)) else {
+            continue;
+        };
+        let version = target.to_string_lossy().into_owned();
+        let mut row = format!(
             "{pkg}  {version}  (shim: {})",
             bin.join(format!("cdlvsm-{pkg}")).display()
         );
+        let meta = state::read_meta(&pkg).ok().flatten();
+        if meta.as_ref().is_some_and(|m| !m.explicit) {
+            row.push_str("  [auto]");
+        }
+        if let Some(m) = &meta {
+            if !m.features.is_empty() {
+                row.push_str(&format!("  [with {}]", m.features.join(", ")));
+            }
+        }
+        let deps = state::dependents(&pkg);
+        let active: Vec<String> = deps
+            .iter()
+            .filter(|e| e.bind == Bind::Active || e.resolved == version)
+            .map(|e| e.from.clone())
+            .collect();
+        if !active.is_empty() {
+            row.push_str(&format!("  needed by {}", active.join(", ")));
+        }
+        let mut exact: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for e in deps
+            .iter()
+            .filter(|e| e.bind == Bind::Exact && e.resolved != version)
+        {
+            exact
+                .entry(e.resolved.clone())
+                .or_default()
+                .push(e.from.clone());
+        }
+        for (v, who) in exact {
+            row.push_str(&format!("; also {v} for {}", who.join(", ")));
+        }
+        rows.push(row);
+    }
+    if rows.is_empty() {
+        println!("No cdlvsm-managed packages installed.");
+        return Ok(());
+    }
+    for row in rows {
+        println!("{row}");
     }
     Ok(())
+}
+
+/// `cdlvsm service <pkg> <verb>`: the package's own service launcher.
+pub fn service_command(name: &str, verb: &str) -> Result<i32> {
+    let Some(tag) = state::active(name) else {
+        return fail(format!("'{name}' is not installed via cdlvsm."));
+    };
+    let dir = paths::package_dir(name).join(tag);
+    let info = state::info_of(name, &dir)?;
+    let Some(launcher) = service::launcher(&dir, &info) else {
+        return fail(format!("{name} is not a service package"));
+    };
+    if !service::VERBS.contains(&verb) {
+        return fail(format!(
+            "unknown service command '{verb}' (one of: {})",
+            service::VERBS.join(", ")
+        ));
+    }
+    service::run(&launcher, verb)
 }
 
 // --- small filesystem helpers ------------------------------------------------
@@ -1005,30 +1304,22 @@ fn symlink(target: &Path, link: &Path) -> Result<()> {
         let _ = fs::create_dir_all(parent);
     }
     std::os::unix::fs::symlink(target, link)
-        .map_err(|e| crate::error::CdlvsmError(format!("symlink {}: {e}", link.display())))
+        .map_err(|e| CdlvsmError(format!("symlink {}: {e}", link.display())))
 }
 
-fn copy_dir(from: &Path, to: &Path) -> Result<()> {
-    let err = |what: &str, p: &Path, e: std::io::Error| {
-        crate::error::CdlvsmError(format!("{what} {}: {e}", p.display()))
-    };
-    fs::create_dir_all(to).map_err(|e| err("mkdir", to, e))?;
-    for entry in fs::read_dir(from).map_err(|e| err("read", from, e))? {
-        let entry = entry.map_err(|e| err("read", from, e))?;
-        let src = entry.path();
-        let dst = to.join(entry.file_name());
-        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            copy_dir(&src, &dst)?;
-        } else {
-            fs::copy(&src, &dst).map_err(|e| err("copy", &src, e))?;
-        }
-    }
-    Ok(())
-}
-
-fn force_symlink(target: &Path, link: &Path) -> Result<()> {
-    let _ = fs::remove_file(link);
-    symlink(target, link)
+/// Point `link` at `target` by renaming a new symlink over it.
+fn swap_symlink(target: &Path, link: &Path) -> Result<()> {
+    let tmp = link.with_file_name(format!(
+        ".{}.tmp-{}",
+        link.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id()
+    ));
+    rm_rf(&tmp);
+    symlink(target, &tmp)?;
+    fs::rename(&tmp, link).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        CdlvsmError(format!("symlink {}: {e}", link.display()))
+    })
 }
 
 fn rm_rf(p: &Path) {

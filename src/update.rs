@@ -13,7 +13,7 @@ use std::fs;
 
 use crate::download::{
     download, extract, find_stage, latest_tag, make_executable, mktemp, need, platform,
-    release_assets, TmpGuard,
+    release_assets, sha256_file, TmpGuard,
 };
 use crate::error::{fail, Result};
 
@@ -47,12 +47,17 @@ pub fn update() -> Result<()> {
     }
 
     let asset = format!("cdlvsm-{tag}-x86_64-linux.tar.gz");
+    let mut expected = None;
     if let Some(assets) = release_assets(REPO, &tag) {
-        if !assets.contains(&asset) {
-            return fail(format!(
-                "release {tag} of {REPO} has no asset named '{asset}'.\nAvailable assets: {}",
-                assets.join(", ")
-            ));
+        match assets.iter().find(|a| a.name == asset) {
+            Some(found) => expected = found.sha256.clone(),
+            None => {
+                let names: Vec<&str> = assets.iter().map(|a| a.name.as_str()).collect();
+                return fail(format!(
+                    "release {tag} of {REPO} has no asset named '{asset}'.\nAvailable assets: {}",
+                    names.join(", ")
+                ));
+            }
         }
     }
 
@@ -63,6 +68,14 @@ pub fn update() -> Result<()> {
     let tarball = tmp.join(&asset);
     eprintln!("Downloading {url}...");
     download(&url, &tarball)?;
+    if let Some(expected) = expected {
+        let actual = sha256_file(&tarball)?;
+        if actual != expected {
+            return fail(format!(
+                "{asset} does not match its published sha256 (expected {expected}, got {actual}); nothing was replaced"
+            ));
+        }
+    }
     extract(&tarball, &tmp)?;
 
     let stage = find_stage(&tmp, &format!("cdlvsm-{tag}"), "cdlvsm")?;
