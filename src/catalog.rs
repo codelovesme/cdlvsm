@@ -89,6 +89,12 @@ fn builtin(name: &str) -> Option<Source> {
         ),
         // Released from the same repository and tag as Mike Desktop. Every
         // release of it carries its own package information.
+        "mike-cli" => s(
+            "codelovesme/mike-desktop",
+            "mike-cli",
+            "CDLVSM_MIKE_CLI_VERSION",
+            None,
+        ),
         "mike-service" => s(
             "codelovesme/mike-desktop",
             "mike-service",
@@ -184,6 +190,10 @@ mod tests {
         assert!(mike.requires[0].constraint.matches("v2.12.1"));
         assert!(!mike.requires[0].constraint.matches("v2.12.0"));
         assert!(builtin("code").unwrap().side_by_side);
+        let cli = builtin("mike-cli").unwrap();
+        assert_eq!(cli.repo, "codelovesme/mike-desktop");
+        assert_eq!(cli.asset_base, "mike-cli");
+        assert!(cli.fallback().is_none());
         assert!(!builtin("mike-service").unwrap().side_by_side);
         assert!(builtin("mike-service").unwrap().fallback().is_none());
         assert!(source("install").is_none() && source("../x").is_none());
