@@ -232,7 +232,8 @@ echo "$here ${1:-}" >> "$SAMPLE_SERVICE_LOG"
 case "${1:-}" in
   status) [ -f "$SAMPLE_SERVICE_LOG.running" ] && exit 0; exit 3 ;;
   start|restart) touch "$SAMPLE_SERVICE_LOG.running" ;;
-  stop|uninstall-unit) rm -f "$SAMPLE_SERVICE_LOG.running" ;;
+  stop) [ -z "${SAMPLE_FAIL_STOP:-}" ] || exit 1; rm -f "$SAMPLE_SERVICE_LOG.running" ;;
+  uninstall-unit) [ -z "${SAMPLE_FAIL_UNINSTALL:-}" ] || exit 1; rm -f "$SAMPLE_SERVICE_LOG.running" ;;
   install-unit) [ -z "${SAMPLE_FAIL_UNIT:-}" ] || exit 1 ;;
 esac
 exit 0

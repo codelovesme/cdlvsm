@@ -13,7 +13,8 @@
 //!
 //! cdlvsm runs `install-unit` after the package becomes active (and again
 //! after an upgrade, followed by `restart` if it was running), and
-//! `uninstall-unit` before the package is removed. It does not start a
+//! `uninstall-unit` before the package is removed; if either fails, the
+//! package is kept, usable, and the removal can be retried. It does not start a
 //! freshly installed service, and none of this pairs a device, signs anyone
 //! in or grants a command: that stays with the service and its clients.
 //! Without a reachable systemd user manager nothing is registered and cdlvsm
@@ -145,19 +146,32 @@ pub fn register(pkg: &str, launcher: &Path, was_running: bool) -> Result<()> {
 
 /// Stop the service and remove its unit before its package goes away. A
 /// detached instance (started without a unit) is stopped too: its files are
-/// about to be deleted.
-pub fn unregister(pkg: &str, launcher: &Path) {
-    if running(launcher) && run(launcher, "stop").map(|c| c != 0).unwrap_or(true) {
-        eprintln!("warning: {pkg}'s service did not stop; check `ps` before reinstalling");
+/// about to be deleted. Fails — so the caller keeps the package, still
+/// usable, for a retry — when `stop` or `uninstall-unit` fails. A launcher
+/// that is gone cannot be asked; that is reported and removal goes on.
+pub fn unregister(pkg: &str, launcher: &Path) -> Result<()> {
+    if !launcher.exists() {
+        eprintln!(
+            "warning: {pkg}'s service launcher {} is missing: its service could not be stopped \
+             or its unit removed; check `systemctl --user list-unit-files`",
+            launcher.display()
+        );
+        return Ok(());
+    }
+    let kept = "nothing was removed; it is still installed. Fix that and retry the removal";
+    if running(launcher) && run(launcher, "stop")? != 0 {
+        return fail(format!(
+            "{pkg}'s service did not stop (`{} stop` failed); {kept}",
+            launcher.display()
+        ));
     }
     if let Manager::Available { .. } = user_manager() {
-        if run(launcher, "uninstall-unit")
-            .map(|c| c != 0)
-            .unwrap_or(true)
-        {
-            eprintln!(
-                "warning: {pkg}'s uninstall-unit failed; check `systemctl --user list-unit-files`"
-            );
+        if run(launcher, "uninstall-unit")? != 0 {
+            return fail(format!(
+                "removing {pkg}'s user unit failed (`{} uninstall-unit`); {kept}",
+                launcher.display()
+            ));
         }
     }
+    Ok(())
 }

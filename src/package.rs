@@ -1106,14 +1106,34 @@ pub fn uninstall(names: &[String]) -> Result<()> {
         ));
         return fail(msg);
     }
+    let mut done: Vec<String> = Vec::new();
     for name in resolve::dependents_first(&Inspect, names) {
-        remove_package(&name);
+        if let Err(e) = remove_package(&name) {
+            return Err(partial(e, &done));
+        }
+        done.push(name);
     }
     report_orphans();
     Ok(())
 }
 
-fn remove_package(name: &str) {
+/// A removal that failed after others completed: those stay removed (each
+/// on its own is complete; nothing else is rolled back).
+fn partial(e: crate::error::CdlvsmError, done: &[String]) -> crate::error::CdlvsmError {
+    if done.is_empty() {
+        return e;
+    }
+    crate::error::CdlvsmError(format!(
+        "{}
+Already uninstalled before this failure: {}.",
+        e.0,
+        done.join(", ")
+    ))
+}
+
+/// Remove one package. A failure stopping its service or removing its unit
+/// leaves it fully installed (files, `current`, shims) for a retry.
+fn remove_package(name: &str) -> Result<()> {
     let pkg_dir = paths::package_dir(name);
     if let Some(tag) = state::active(name) {
         let dir = pkg_dir.join(&tag);
@@ -1121,7 +1141,7 @@ fn remove_package(name: &str) {
             .ok()
             .and_then(|i| service::launcher(&dir, &i))
         {
-            service::unregister(name, &launcher);
+            service::unregister(name, &launcher)?;
             eprintln!(
                 "note: {name}'s own configuration and state (e.g. ~/.config/{name}, ~/.local/state/{name}) are kept."
             );
@@ -1150,6 +1170,7 @@ fn remove_package(name: &str) {
         crate::desktop::refresh_terminal_apps(name);
     }
     println!("Uninstalled {name}.");
+    Ok(())
 }
 
 /// Packages cdlvsm installed for others that nothing needs any more, and
@@ -1195,6 +1216,7 @@ fn report_orphans() {
 pub fn autoremove() -> Result<()> {
     let _lock = lock()?;
     let mut removed = 0;
+    let mut done: Vec<String> = Vec::new();
     // Removing an orphan can orphan what it needed: repeat until none.
     for _ in 0..resolve::MAX_PACKAGES {
         let (pkgs, versions) = orphans();
@@ -1202,7 +1224,10 @@ pub fn autoremove() -> Result<()> {
             break;
         }
         for name in resolve::dependents_first(&Inspect, &pkgs) {
-            remove_package(&name);
+            if let Err(e) = remove_package(&name) {
+                return Err(partial(e, &done));
+            }
+            done.push(name);
             removed += 1;
         }
         for (name, v) in versions {

@@ -186,7 +186,14 @@ shows `[auto]`, `[with …]`, `needed by …` and side-by-side versions in use.
   (repeatedly, as removing one can free another) and unused side-by-side
   versions it installed. Explicit packages and the active version are kept.
 - Old version directories that were active once are kept, as before.
-- A service is stopped and its unit removed before its files. Its own
+- A service is stopped and its unit removed before its files. If `stop`
+  or `uninstall-unit` fails, that package is not removed: its files,
+  `current` and shims stay, the command exits 1, and running it again
+  retries. With several names (or in `autoremove`), packages removed before
+  the failure stay removed and are named; nothing is rolled back, and a
+  service's own side effects (a unit `uninstall-unit` half-removed, an
+  instance `stop` half-stopped) are the launcher's. A launcher missing from
+  its package cannot be asked: cdlvsm warns and removes the files. Its own
   configuration and state (`~/.config/<pkg>`, `~/.local/state/<pkg>`…) are
   never deleted. Shims are removed only when they are cdlvsm's own symlinks.
 

@@ -652,6 +652,99 @@ fn without_a_user_manager_nothing_is_registered_or_claimed() {
     );
 }
 
+/// The service package is still whole and usable: files, `current`, shim.
+fn still_installed(e: &Env) {
+    assert_eq!(e.current("syncd"), "v0.3.0");
+    assert!(e.pkg("syncd").join("v0.3.0/syncd").exists());
+    let shim = e.prefix.join("bin/cdlvsm-syncd");
+    assert!(fs::symlink_metadata(&shim).is_ok_and(|m| m.file_type().is_symlink()));
+    assert_eq!(
+        e.run(&["service", "syncd", "status"]).code,
+        0,
+        "still running"
+    );
+}
+
+#[test]
+fn a_service_that_does_not_stop_is_not_removed() {
+    let mut e = Env::new("stopfail");
+    e.sample();
+    e.extra = vec![
+        (
+            "DBUS_SESSION_BUS_ADDRESS".into(),
+            "unix:path=/nonexistent/bus".into(),
+        ),
+        ("XDG_RUNTIME_DIR".into(), "/nonexistent".into()),
+    ];
+    e.ok(&["install", "notes"]);
+    e.ok(&["service", "syncd", "start"]);
+    let base = e.extra.clone();
+    e.extra.push(("SAMPLE_FAIL_STOP".into(), "1".into()));
+
+    // Several names: notes goes first and stays gone; syncd stays, usable.
+    let o = e.fails(&["uninstall", "notes", "syncd"]);
+    assert!(
+        o.stderr.contains("syncd's service did not stop")
+            && o.stderr
+                .contains("nothing was removed; it is still installed"),
+        "{}",
+        o.stderr
+    );
+    assert!(
+        o.stderr
+            .contains("Already uninstalled before this failure: notes."),
+        "{}",
+        o.stderr
+    );
+    assert!(!e.pkg("notes").exists());
+    still_installed(&e);
+
+    // autoremove: the same, and nothing it would free after syncd is touched.
+    let o = e.fails(&["autoremove"]);
+    assert!(
+        o.stderr.contains("syncd's service did not stop"),
+        "{}",
+        o.stderr
+    );
+    still_installed(&e);
+    assert_eq!(e.versions("rt"), ["v1.4.0"]);
+
+    // Retry once the service can stop.
+    e.extra = base;
+    let o = e.ok(&["autoremove"]);
+    assert!(o.stdout.contains("Uninstalled syncd."), "{}", o.stdout);
+    assert!(!e.pkg("syncd").exists() && !e.prefix.join("bin/cdlvsm-syncd").exists());
+}
+
+#[test]
+fn a_failed_unit_removal_keeps_the_package() {
+    if !user_manager() {
+        eprintln!("skipping: no systemd user manager here");
+        return;
+    }
+    // The sample launcher's verbs only log: no real unit is written.
+    let mut e = Env::new("unitrmfail");
+    e.sample();
+    e.ok(&["install", "syncd"]);
+    e.ok(&["service", "syncd", "start"]);
+    e.extra.push(("SAMPLE_FAIL_UNINSTALL".into(), "1".into()));
+    let o = e.fails(&["uninstall", "syncd"]);
+    assert!(
+        o.stderr.contains("removing syncd's user unit failed")
+            && o.stderr.contains("still installed"),
+        "{}",
+        o.stderr
+    );
+    assert!(e.log().iter().any(|l| l == "v0.3.0 stop"), "{:?}", e.log());
+    // Stopped, but otherwise whole: it can be started again or removed.
+    assert_eq!(e.current("syncd"), "v0.3.0");
+    assert!(e.prefix.join("bin/cdlvsm-syncd").exists());
+    e.ok(&["service", "syncd", "start"]);
+    e.extra.clear();
+    e.ok(&["uninstall", "syncd"]);
+    assert!(!e.pkg("syncd").exists());
+}
+
 #[test]
 fn a_failed_registration_is_reported_on_an_installed_package() {
     if !user_manager() {
