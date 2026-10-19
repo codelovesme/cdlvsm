@@ -1,9 +1,16 @@
 //! Release versions and the constraints dependencies put on them.
 //!
-//! A version is a release tag: `v2.14.5`, `2.14.5`, `v0.4.0-beta.2`. Three
-//! numeric parts, compared numerically; a pre-release (`-…`) sorts before
-//! its release, and pre-release identifiers compare as semver does (numeric
-//! parts numerically, others lexically).
+//! A version is a release tag: `v2.14.5`, `2.14.5`, `v0.4.0-beta.2`. The
+//! supported syntax is semver's core and pre-release, with an optional `v`:
+//! `[v]MAJOR.MINOR.PATCH[-PRE]`, where each core part is ASCII digits
+//! without a leading zero (`0` itself is fine) and `PRE` is one or more
+//! dot-separated identifiers, each non-empty `[0-9A-Za-z-]`, a numeric one
+//! again without a leading zero. Build metadata (`+…`), signs, spaces and
+//! anything else are not versions. Parts compare numerically; a pre-release
+//! sorts before its release, and pre-release identifiers compare as semver
+//! does (numeric parts numerically and below others, others lexically).
+//! Because every accepted spelling is canonical, two tags compare equal only
+//! when they spell the same version (`v` aside), so `Ord` agrees with `Eq`.
 //!
 //! A constraint is a conjunction of comparisons, space- or comma-separated:
 //! `>=2.12.1 <2.15.0`, `=0.5.0`, or nothing (any version).
@@ -27,15 +34,22 @@ impl Version {
             None => (body, None),
         };
         let mut parts = core.split('.');
-        let major = parts.next()?.parse().ok()?;
-        let minor = parts.next()?.parse().ok()?;
-        let patch = parts.next()?.parse().ok()?;
+        let major = numeric(parts.next()?)?;
+        let minor = numeric(parts.next()?)?;
+        let patch = numeric(parts.next()?)?;
         if parts.next().is_some() {
             return None;
         }
         let pre = match pre {
-            Some("") => return None,
-            Some(p) => p.split('.').map(str::to_string).collect(),
+            Some(p) => p
+                .split('.')
+                .map(|id| {
+                    let ok = !id.is_empty()
+                        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                        && (!id.bytes().all(|b| b.is_ascii_digit()) || numeric(id).is_some());
+                    ok.then(|| id.to_string())
+                })
+                .collect::<Option<Vec<_>>>()?,
             None => Vec::new(),
         };
         Some(Version {
@@ -45,6 +59,14 @@ impl Version {
             pre,
         })
     }
+}
+
+/// A numeric part: ASCII digits, no leading zero, fits in a u64.
+fn numeric(s: &str) -> Option<u64> {
+    let canonical = !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && (s == "0" || !s.starts_with('0'));
+    canonical.then(|| s.parse().ok()).flatten()
 }
 
 impl Ord for Version {
@@ -57,11 +79,11 @@ impl Ord for Version {
                 (false, true) => Ordering::Less,
                 (false, false) => {
                     for (a, b) in self.pre.iter().zip(&other.pre) {
-                        let order = match (a.parse::<u64>(), b.parse::<u64>()) {
-                            (Ok(x), Ok(y)) => x.cmp(&y),
-                            (Ok(_), Err(_)) => Ordering::Less,
-                            (Err(_), Ok(_)) => Ordering::Greater,
-                            (Err(_), Err(_)) => a.cmp(b),
+                        let order = match (numeric(a), numeric(b)) {
+                            (Some(x), Some(y)) => x.cmp(&y),
+                            (Some(_), None) => Ordering::Less,
+                            (None, Some(_)) => Ordering::Greater,
+                            (None, None) => a.cmp(b),
                         };
                         if order != Ordering::Equal {
                             return order;
@@ -244,5 +266,43 @@ mod tests {
         assert!(Constraint::parse("~2.1.0").is_err());
         assert!(Version::parse("v2.14").is_none());
         assert!(Version::parse("v2.14.5.1").is_none());
+    }
+
+    #[test]
+    fn only_canonical_spellings_are_versions() {
+        for bad in [
+            "v01.2.3",
+            "1.02.3",
+            "1.2.03",
+            "1.2.3-",
+            "1.2.3-beta..1",
+            "1.2.3-.beta",
+            "1.2.3-beta.",
+            "1.2.3-beta.01",
+            "1.2.3-00",
+            "1.2.3-be ta",
+            "1.2.3-beta_1",
+            "1.2.3+build",
+            "+1.2.3",
+            "1..3",
+            "1.2.",
+            "v1.2.99999999999999999999",
+        ] {
+            assert!(Version::parse(bad).is_none(), "{bad}");
+            assert!(Constraint::parse(&format!(">={bad}")).is_err(), "{bad}");
+        }
+        for good in ["0.0.0", "v10.20.30", "1.2.3-0", "1.2.3-0a", "1.2.3-x-y.10", "1.2.3-01a"] {
+            assert!(Version::parse(good).is_some(), "{good}");
+        }
+        // Ord agrees with Eq: equal order means the same version.
+        let tags = ["1.2.3-1", "1.2.3-1a", "1.2.3-a", "1.2.3-a.1", "1.2.3", "v1.2.3"];
+        for a in tags {
+            for b in tags {
+                let (x, y) = (Version::parse(a).unwrap(), Version::parse(b).unwrap());
+                assert_eq!(x.cmp(&y) == Ordering::Equal, x == y, "{a} {b}");
+            }
+        }
+        assert!(Version::parse("1.2.3-2").unwrap() < Version::parse("1.2.3-10").unwrap());
+        assert!(Version::parse("1.2.3-10").unwrap() < Version::parse("1.2.3-1a").unwrap());
     }
 }

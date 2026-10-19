@@ -33,6 +33,14 @@ on-dependency-change=code code set {shim:code}
 | `service` | the launcher in the release that implements the service contract (below). |
 | `on-dependency-change` | `<dependency> <args…>`: run `<this package> <args…>` after this package is activated or that dependency's active version moves. `{shim:<pkg>}` is replaced with `$PREFIX/bin/cdlvsm-<pkg>`. |
 
+A version is `[v]MAJOR.MINOR.PATCH[-PRE]`: numeric parts without leading
+zeros (`0` itself is fine); `PRE` is dot-separated non-empty identifiers of
+`[0-9A-Za-z-]`, numeric ones again without leading zeros. It orders as
+semver (a pre-release before its release). Anything else — `01.2.3`,
+`1.2.3-beta..1`, `1.2.3-beta.01`, build metadata `+…`, `^`/`~` ranges — is
+not a version: refused in a constraint, and a release tag spelled that way
+satisfies only an empty constraint.
+
 Unknown keys are an error. The file is public: no credentials, account or
 machine configuration belong in it.
 
