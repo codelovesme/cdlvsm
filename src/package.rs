@@ -311,6 +311,14 @@ impl World for Real {
     }
 }
 
+fn conventional_asset(pkg: &str, asset_base: &str, tag: &str) -> (String, bool) {
+    let single_code = pkg == "code"
+        && crate::version::Version::parse(tag)
+            .is_some_and(|v| v >= crate::version::Version::parse("0.5.0").unwrap());
+    let base = if single_code { pkg } else { asset_base };
+    (format!("{base}-{tag}-x86_64-linux.tar.gz"), !single_code)
+}
+
 /// Pick the release asset to download, with its published sha256.
 ///
 /// Upstream asset naming isn't frozen: `code` shipped per-tier tarballs
@@ -330,7 +338,8 @@ fn resolve_asset(
     // No listing (offline, rate-limited, private repo): assume the
     // conventional name and let the download report the real failure.
     let Some(assets) = list_assets(repo, tag) else {
-        return Ok((preferred, true, None));
+        let (asset, tiered) = conventional_asset(pkg, asset_base, tag);
+        return Ok((asset, tiered, None));
     };
     if let Some(a) = assets.iter().find(|a| a.name == preferred) {
         return Ok((preferred, true, a.sha256.clone()));
@@ -1367,4 +1376,29 @@ fn path_hint(bin: &Path) {
         bin.display()
     );
     eprintln!("  export PATH=\"{}:$PATH\"", bin.display());
+}
+
+#[cfg(test)]
+mod asset_fallback_tests {
+    use super::conventional_asset;
+
+    #[test]
+    fn unavailable_listing_uses_the_documented_release_layout() {
+        for tier in ["code-sdk", "code-runtime"] {
+            assert_eq!(
+                conventional_asset("code", tier, "v0.4.1"),
+                (format!("{tier}-v0.4.1-x86_64-linux.tar.gz"), true)
+            );
+            for tag in ["v0.5.0", "v2.16.0", "v2.17.0"] {
+                assert_eq!(
+                    conventional_asset("code", tier, tag),
+                    (format!("code-{tag}-x86_64-linux.tar.gz"), false)
+                );
+            }
+        }
+        assert_eq!(
+            conventional_asset("mike", "mike-desktop", "v0.5.0"),
+            ("mike-desktop-v0.5.0-x86_64-linux.tar.gz".into(), true)
+        );
+    }
 }
