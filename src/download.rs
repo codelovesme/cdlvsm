@@ -44,18 +44,44 @@ pub fn need(tool: &str) -> Result<()> {
     Ok(())
 }
 
-/// Fetch the latest release tag for `owner/repo` via the GitHub API.
+/// The latest release tag for `owner/repo`: from the GitHub API, else from
+/// where `github.com/<repo>/releases/latest` redirects.
 ///
+/// The API allows 60 unauthenticated requests an hour per address, which
+/// machines sharing one (an office, CI runners) run out of; the web page
+/// has no such limit, and redirects to `…/releases/tag/<tag>`.
+pub fn latest_tag(repo: &str) -> Result<String> {
+    if let Some(tag) = latest_tag_api(repo) {
+        return Ok(tag);
+    }
+    let url = format!("https://github.com/{repo}/releases/latest");
+    let out = Command::new(program("curl"))
+        .args(["-sSLI", "-w", "\n%{url_effective}\n", &url])
+        .output()
+        .map_err(|e| crate::error::CdlvsmError(format!("failed to run curl: {e}")))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let tag = text
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().rsplit_once("/releases/tag/"))
+        .map(|(_, tag)| tag.to_string())
+        .filter(|t| !t.is_empty() && !t.contains('/'));
+    match tag {
+        Some(tag) if out.status.success() => Ok(tag),
+        _ => fail(format!("could not fetch latest release info for {repo}")),
+    }
+}
+
 /// Deliberately the same grep/sed extraction the shell prototype used — not a
 /// JSON dependency. Good enough for GitHub's stable `"tag_name": "..."` field.
-pub fn latest_tag(repo: &str) -> Result<String> {
+fn latest_tag_api(repo: &str) -> Option<String> {
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let out = Command::new(program("curl"))
         .args(["-fsSL", &url])
         .output()
-        .map_err(|e| crate::error::CdlvsmError(format!("failed to run curl: {e}")))?;
+        .ok()?;
     if !out.status.success() {
-        return fail(format!("could not fetch latest release info for {repo}"));
+        return None;
     }
     let body = String::from_utf8_lossy(&out.stdout);
     for line in body.lines() {
@@ -69,16 +95,14 @@ pub fn latest_tag(repo: &str) -> Result<String> {
                     if let Some(end) = tail.find('"') {
                         let tag = tail[..end].trim().to_string();
                         if !tag.is_empty() {
-                            return Ok(tag);
+                            return Some(tag);
                         }
                     }
                 }
             }
         }
     }
-    fail(format!(
-        "could not determine the latest release version for {repo}"
-    ))
+    None
 }
 
 pub fn download(url: &str, dest: &Path) -> Result<()> {
@@ -124,6 +148,38 @@ pub struct Asset {
 /// only inside the assets array, so its basename is the asset name; the
 /// `digest` field comes earlier in the same asset object.
 pub fn release_assets(repo: &str, tag: &str) -> Option<Vec<Asset>> {
+    release_assets_api(repo, tag).or_else(|| release_assets_page(repo, tag))
+}
+
+/// The asset names from the release's web page, when the API is out of
+/// requests (see `latest_tag`). It carries no digests: those archives are
+/// downloaded unchecked, as when no listing could be had at all.
+fn release_assets_page(repo: &str, tag: &str) -> Option<Vec<Asset>> {
+    let url = format!("https://github.com/{repo}/releases/expanded_assets/{tag}");
+    let out = Command::new(program("curl"))
+        .args(["-fsSL", &url])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&out.stdout);
+    let marker = format!("href=\"/{repo}/releases/download/{tag}/");
+    let mut assets: Vec<Asset> = body
+        .split(&marker)
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .filter(|name| !name.is_empty() && !name.contains('/'))
+        .map(|name| Asset {
+            name: name.to_string(),
+            sha256: None,
+        })
+        .collect();
+    assets.dedup_by(|a, b| a.name == b.name);
+    (!assets.is_empty()).then_some(assets)
+}
+
+fn release_assets_api(repo: &str, tag: &str) -> Option<Vec<Asset>> {
     let url = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
     let out = Command::new(program("curl"))
         .args(["-fsSL", &url])

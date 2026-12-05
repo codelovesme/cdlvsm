@@ -66,7 +66,13 @@ elif [ -n "${CDLVSM_CLI_VERSION:-}" ]; then
 else
     echo "Fetching latest release info..."
     tag=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" \
-        | grep -m1 '"tag_name"' | sed -E 's/.*"tag_name": *"([^"]+)".*/\1/')
+        | grep -m1 '"tag_name"' | sed -E 's/.*"tag_name": *"([^"]+)".*/\1/' || true)
+    # The API allows 60 requests an hour per address; the web page, which
+    # redirects to .../releases/tag/<tag>, has no such limit.
+    if [ -z "$tag" ]; then
+        tag=$(curl -sSLI -o /dev/null -w '%{url_effective}' \
+            "https://github.com/$REPO/releases/latest" | sed -n 's|.*/releases/tag/||p')
+    fi
     if [ -z "$tag" ]; then
         echo "error: could not determine the latest release version." >&2
         echo "If a release hasn't been published yet, build from source instead." >&2
