@@ -46,7 +46,15 @@ if ($env:CDLVSM_ARCHIVE) {
     $tag = $env:CDLVSM_CLI_VERSION
 } else {
     Write-Host 'Fetching latest release info...'
-    $tag = (Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest").tag_name
+    try {
+        $tag = (Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest").tag_name
+    } catch {
+        # The API allows 60 requests an hour per address; the web page, which
+        # redirects to .../releases/tag/<tag>, has no such limit.
+        $page = Invoke-WebRequest "https://github.com/$Repo/releases/latest" -UseBasicParsing
+        $final = if ($page.BaseResponse.RequestMessage) { $page.BaseResponse.RequestMessage.RequestUri } else { $page.BaseResponse.ResponseUri }
+        $tag = ($final.AbsoluteUri -split '/releases/tag/')[1]
+    }
     if (-not $tag) { Write-Error 'could not determine the latest release version.' }
 }
 
