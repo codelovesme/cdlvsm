@@ -610,10 +610,15 @@ fn without_a_user_manager_nothing_is_registered_or_claimed() {
         ("XDG_RUNTIME_DIR".into(), "/nonexistent".into()),
     ];
     let o = e.ok(&["install", "syncd"]);
+    // Linux without a reachable session bus; macOS has no systemd at all.
+    let why = if cfg!(target_os = "linux") {
+        "no systemd user manager is reachable"
+    } else {
+        "systemctl is not installed (no systemd)"
+    };
     assert!(
-        o.stderr.contains(
-            "syncd's user service was not registered: no systemd user manager is reachable"
-        ),
+        o.stderr
+            .contains(&format!("syncd's user service was not registered: {why}")),
         "{}",
         o.stderr
     );
@@ -907,6 +912,10 @@ fn euglena_gets_code_and_is_pointed_at_its_shim_across_upgrades() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "Mike's window is WebKitGTK, which cdlvsm installs only on Linux"
+)]
 fn legacy_mike_upgrades_an_old_code_and_the_old_name_still_installs() {
     let e = Env::new("mike_legacy");
     for t in ["v2.10.0", "v2.16.0"] {
