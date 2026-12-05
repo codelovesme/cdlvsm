@@ -15,6 +15,8 @@
 #                       version — don't confuse the two.
 #   PREFIX              install root (default: $HOME/.local); binary goes in
 #                       $PREFIX/bin
+#   CDLVSM_ARCHIVE      install this local cdlvsm-*.tar.gz instead of
+#                       downloading one (how a build is tried before release)
 set -eu
 
 REPO="codelovesme/cdlvsm"
@@ -30,17 +32,36 @@ need() {
 need curl
 need tar
 
-# --- Platform check -----------------------------------------------------
-os="$(uname -s)"
-arch="$(uname -m)"
-if [ "$os" != "Linux" ] || [ "$arch" != "x86_64" ]; then
-    echo "error: prebuilt binaries are only available for Linux x86_64 (detected: $os $arch)." >&2
+# --- Platform -------------------------------------------------------------
+# Archives are named `<arch>-<os>`, the same names cdlvsm uses for every
+# package: x86_64-linux, aarch64-linux, aarch64-macos, ...
+unsupported() {
+    echo "error: cdlvsm has no prebuilt binary for $1." >&2
     echo "Build from source instead — see: https://github.com/$REPO#building-from-source" >&2
     exit 1
+}
+case "$(uname -s)" in
+    Linux) os=linux ;;
+    Darwin) os=macos ;;
+    *) unsupported "$(uname -s)" ;;
+esac
+case "$(uname -m)" in
+    x86_64 | amd64) arch=x86_64 ;;
+    aarch64 | arm64) arch=aarch64 ;;
+    *) unsupported "$(uname -m)" ;;
+esac
+# An Intel build of a shell under Rosetta reports x86_64 on an Apple-silicon
+# Mac; the native binary is the one to install there.
+if [ "$os" = macos ] && [ "$arch" = x86_64 ] \
+    && [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then
+    arch=aarch64
 fi
+platform="$arch-$os"
 
 # --- Resolve version ------------------------------------------------------
-if [ -n "${CDLVSM_CLI_VERSION:-}" ]; then
+if [ -n "${CDLVSM_ARCHIVE:-}" ]; then
+    tag=local
+elif [ -n "${CDLVSM_CLI_VERSION:-}" ]; then
     tag="$CDLVSM_CLI_VERSION"
 else
     echo "Fetching latest release info..."
@@ -54,13 +75,18 @@ else
 fi
 
 # --- Download + extract ---------------------------------------------------
-asset="cdlvsm-${tag}-x86_64-linux.tar.gz"
+asset="cdlvsm-${tag}-${platform}.tar.gz"
 url="https://github.com/$REPO/releases/download/$tag/$asset"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-echo "Downloading $url..."
-curl -fsSL "$url" -o "$tmp/$asset"
+if [ -n "${CDLVSM_ARCHIVE:-}" ]; then
+    cp "$CDLVSM_ARCHIVE" "$tmp/$asset"
+elif echo "Downloading $url..." && ! curl -fsSL "$url" -o "$tmp/$asset"; then
+    echo "error: cdlvsm $tag is not built for $platform (no $asset in the release)." >&2
+    echo "Build from source instead — see: https://github.com/$REPO#building-from-source" >&2
+    exit 1
+fi
 
 tar -xzf "$tmp/$asset" -C "$tmp"
 stage_dir=$(find "$tmp" -maxdepth 1 -type d -name 'cdlvsm-*')

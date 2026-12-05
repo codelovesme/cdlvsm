@@ -12,6 +12,10 @@
 //! The systemd test writes one uniquely named user unit, with a scratch
 //! environment file (its own state and runtime directories, a loopback host
 //! nothing listens on), and removes it again, even when it fails.
+//!
+//! Unix only (Mike, which is Linux-only); tests/platforms.rs covers the install path on
+//! Windows too.
+#![cfg(unix)]
 
 mod common;
 

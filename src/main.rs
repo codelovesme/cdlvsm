@@ -20,6 +20,7 @@ mod catalog;
 mod desktop;
 mod download;
 mod error;
+mod link;
 mod manifest;
 mod package;
 mod paths;
@@ -29,7 +30,6 @@ mod state;
 mod update;
 mod version;
 
-use std::os::unix::process::CommandExt;
 use std::process::Command;
 
 use error::Result;
@@ -218,7 +218,7 @@ fn dispatch(name: &str, rest: &[String]) -> Result<i32> {
         return Ok(1);
     }
 
-    // exec() replaces this process image: same PID, so exit code and signal
+    // On Unix, exec() replaces this process image: same PID, so exit code and signal
     // handling (Ctrl-C, etc.) are exactly what running the target directly
     // would give — no translation logic. Default Command inherits stdin/
     // stdout/stderr, which is the transparent passthrough we want; do NOT
@@ -231,15 +231,29 @@ fn dispatch(name: &str, rest: &[String]) -> Result<i32> {
     //
     // Nothing is printed before this point, so there's no buffered output to
     // flush — exec() does not run Rust destructors/atexit.
-    let err = Command::new(&target)
+    let mut command = Command::new(&target);
+    command
         .env("CDLVSM_INVOKED_AS", format!("cdlvsm {name}"))
-        .args(rest)
-        .exec();
-    // exec() only returns on failure.
-    Err(error::CdlvsmError(format!(
-        "failed to exec {}: {err}",
-        target.display()
-    )))
+        .args(rest);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = command.exec();
+        // exec() only returns on failure.
+        Err(error::CdlvsmError(format!(
+            "failed to exec {}: {err}",
+            target.display()
+        )))
+    }
+    // Windows has no exec: run the tool, wait, and hand back its exit code.
+    // Ctrl-C reaches both processes (one console), and cdlvsm only waits.
+    #[cfg(not(unix))]
+    {
+        let status = command
+            .status()
+            .map_err(|e| error::CdlvsmError(format!("failed to run {}: {e}", target.display())))?;
+        Ok(status.code().unwrap_or(1))
+    }
 }
 
 fn print_usage() {

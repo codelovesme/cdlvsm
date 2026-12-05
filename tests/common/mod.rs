@@ -12,6 +12,32 @@ pub fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_cdlvsm")
 }
 
+/// This machine's archive platform, `<arch>-<os>`: what cdlvsm itself
+/// looks for, so the sample releases are built for the machine under test.
+pub fn platform() -> String {
+    format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS)
+}
+
+/// The sha256 of a file, as `sha256sum` (Linux) or `shasum -a 256` (macOS).
+pub fn sha256(path: &std::path::Path) -> String {
+    let out = Command::new("sha256sum")
+        .arg(path)
+        .output()
+        .or_else(|_| {
+            Command::new("shasum")
+                .args(["-a", "256"])
+                .arg(path)
+                .output()
+        })
+        .unwrap();
+    assert!(out.status.success(), "hash {}", path.display());
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string()
+}
+
 pub struct Env {
     pub prefix: PathBuf,
     pub mirror: PathBuf,
@@ -146,7 +172,7 @@ impl Env {
         files: &[(&str, &str)],
     ) -> PathBuf {
         let dir = self.mirror.join(repo).join(tag);
-        let stem = format!("{asset}-{tag}-x86_64-linux");
+        let stem = format!("{asset}-{tag}-{}", platform());
         let stage = self.mirror.join("work").join(&stem);
         let _ = fs::remove_dir_all(&stage);
         fs::create_dir_all(&stage).unwrap();
@@ -167,13 +193,7 @@ impl Env {
             .status()
             .unwrap();
         assert!(st.success());
-        let hash = Command::new("sha256sum").arg(&tarball).output().unwrap();
-        let hash = String::from_utf8_lossy(&hash.stdout);
-        fs::write(
-            dir.join(format!("{stem}.tar.gz.sha256")),
-            hash.split_whitespace().next().unwrap(),
-        )
-        .unwrap();
+        fs::write(dir.join(format!("{stem}.tar.gz.sha256")), sha256(&tarball)).unwrap();
         fs::write(self.mirror.join(repo).join("latest"), tag).unwrap();
         tarball
     }

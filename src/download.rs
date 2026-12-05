@@ -6,21 +6,39 @@
 //! faked in tests) without touching install logic.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::error::{fail, Result};
 
+/// Whether an external tool is on PATH (as `<tool>.exe` on Windows, where
+/// curl and tar ship with the system since Windows 10).
+fn on_path(tool: &str) -> bool {
+    let file = format!("{tool}{}", std::env::consts::EXE_SUFFIX);
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(&file).is_file()))
+}
+
+/// The program to run for `curl` or `tar`. On Windows, the system's own
+/// (System32, since Windows 10): another `tar` earlier on PATH — Git's GNU
+/// tar, say — reads `C:\...` as a remote host.
+pub fn program(tool: &str) -> PathBuf {
+    if cfg!(windows) {
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let system = PathBuf::from(root)
+                .join("System32")
+                .join(format!("{tool}.exe"));
+            if system.is_file() {
+                return system;
+            }
+        }
+    }
+    PathBuf::from(tool)
+}
+
 /// Assert an external tool is on PATH, or fail cleanly.
 pub fn need(tool: &str) -> Result<()> {
-    let found = Command::new("sh")
-        .arg("-c")
-        .arg(format!("command -v {tool} >/dev/null 2>&1", tool = tool))
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !found {
+    if !on_path(tool) && !program(tool).is_absolute() {
         return fail(format!("'{tool}' is required but not found on PATH."));
     }
     Ok(())
@@ -32,7 +50,7 @@ pub fn need(tool: &str) -> Result<()> {
 /// JSON dependency. Good enough for GitHub's stable `"tag_name": "..."` field.
 pub fn latest_tag(repo: &str) -> Result<String> {
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let out = Command::new("curl")
+    let out = Command::new(program("curl"))
         .args(["-fsSL", &url])
         .output()
         .map_err(|e| crate::error::CdlvsmError(format!("failed to run curl: {e}")))?;
@@ -64,7 +82,7 @@ pub fn latest_tag(repo: &str) -> Result<String> {
 }
 
 pub fn download(url: &str, dest: &Path) -> Result<()> {
-    let status = Command::new("curl")
+    let status = Command::new(program("curl"))
         .args(["-fsSL", url, "-o"])
         .arg(dest)
         .status()
@@ -76,7 +94,7 @@ pub fn download(url: &str, dest: &Path) -> Result<()> {
 }
 
 pub fn extract(tarball: &Path, into: &Path) -> Result<()> {
-    let status = Command::new("tar")
+    let status = Command::new(program("tar"))
         .arg("-xzf")
         .arg(tarball)
         .arg("-C")
@@ -107,7 +125,10 @@ pub struct Asset {
 /// `digest` field comes earlier in the same asset object.
 pub fn release_assets(repo: &str, tag: &str) -> Option<Vec<Asset>> {
     let url = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
-    let out = Command::new("curl").args(["-fsSL", &url]).output().ok()?;
+    let out = Command::new(program("curl"))
+        .args(["-fsSL", &url])
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -226,15 +247,55 @@ pub fn fetch_asset(repo: &str, tag: &str, asset: &str, dest: &Path) -> Result<St
     }
 }
 
-/// The sha256 of a file, through coreutils' `sha256sum`.
+/// The command that hashes a file: Windows' own `certutil -hashfile` there
+/// (a `sha256sum` from Git on PATH escapes a `\` path, prefixing its output
+/// with a backslash), else coreutils' `sha256sum` (Linux), else `shasum -a
+/// 256` (macOS ships Perl's `shasum`, not coreutils). The hash is the first
+/// 64-hex-digit word of what each prints.
+fn sha256_command() -> Option<(&'static str, &'static [&'static str])> {
+    if cfg!(windows) {
+        return on_path("certutil").then_some(("certutil", &["-hashfile"]));
+    }
+    if on_path("sha256sum") {
+        Some(("sha256sum", &[]))
+    } else if on_path("shasum") {
+        Some(("shasum", &["-a", "256"]))
+    } else {
+        None
+    }
+}
+
+/// Fail cleanly when neither hashing command is on PATH.
+pub fn need_sha256() -> Result<()> {
+    match sha256_command() {
+        Some(_) => Ok(()),
+        None => fail(
+            "'sha256sum', 'shasum' or 'certutil' is required to check downloads; none is on PATH.",
+        ),
+    }
+}
+
+/// The sha256 of a file, through `sha256sum` or `shasum -a 256`.
 pub fn sha256_file(path: &Path) -> Result<String> {
-    let out = Command::new("sha256sum")
-        .arg(path)
+    let Some((tool, args)) = sha256_command() else {
+        return fail(
+            "'sha256sum', 'shasum' or 'certutil' is required to check downloads; none is on PATH.",
+        );
+    };
+    let mut command = Command::new(tool);
+    command.args(args).arg(path);
+    if tool == "certutil" {
+        command.arg("SHA256");
+    }
+    let out = command
         .output()
-        .map_err(|e| crate::error::CdlvsmError(format!("failed to run sha256sum: {e}")))?;
+        .map_err(|e| crate::error::CdlvsmError(format!("failed to run {tool}: {e}")))?;
     let text = String::from_utf8_lossy(&out.stdout);
-    match text.split_whitespace().next() {
-        Some(hash) if out.status.success() && hash.len() == 64 => Ok(hash.to_string()),
+    let hash = text
+        .split_whitespace()
+        .find(|w| w.len() == 64 && w.chars().all(|c| c.is_ascii_hexdigit()));
+    match hash {
+        Some(hash) if out.status.success() => Ok(hash.to_ascii_lowercase()),
         _ => fail(format!("could not hash {}", path.display())),
     }
 }
@@ -245,24 +306,81 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 // (updating cdlvsm itself) — the download → extract → locate-binary sequence
 // is identical for both.
 
-pub fn platform() -> (String, String) {
-    let os = run_capture("uname", &["-s"]).unwrap_or_default();
-    let arch = run_capture("uname", &["-m"]).unwrap_or_default();
-    (os, arch)
-}
-
-fn run_capture(cmd: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(cmd).args(args).output().ok()?;
-    if !out.status.success() {
-        return None;
+/// This machine's platform as release archives name it, `<arch>-<os>`:
+/// `x86_64-linux`, `aarch64-linux`, `aarch64-macos`, `x86_64-macos`,
+/// `x86_64-windows`, `aarch64-windows`. One name for every package.
+///
+/// It is the platform this cdlvsm was built for — each platform gets its own
+/// build — so a cdlvsm never picks another machine's archives.
+/// `CDLVSM_PLATFORM` overrides it, for tests and for trying a release's
+/// archive names from another machine.
+pub fn platform_name() -> Result<String> {
+    if let Ok(p) = std::env::var("CDLVSM_PLATFORM") {
+        if !p.is_empty() {
+            return Ok(p);
+        }
     }
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let os = match std::env::consts::OS {
+        os @ ("linux" | "macos" | "windows") => os,
+        other => {
+            return fail(format!(
+                "cdlvsm has no prebuilt packages for the '{other}' operating system"
+            ))
+        }
+    };
+    let arch = match std::env::consts::ARCH {
+        arch @ ("x86_64" | "aarch64") => arch,
+        other => {
+            return fail(format!(
+                "cdlvsm has no prebuilt packages for the '{other}' processor"
+            ))
+        }
+    };
+    Ok(format!("{arch}-{os}"))
 }
 
+/// The platforms a release builds `<base>-<tag>-…` for, from its asset names.
+pub fn platforms_in<'a>(assets: &'a [Asset], base: &str, tag: &str) -> Vec<&'a str> {
+    let prefix = format!("{base}-{tag}-");
+    let mut found: Vec<&str> = assets
+        .iter()
+        .filter_map(|a| a.name.strip_prefix(&prefix))
+        .filter_map(|rest| {
+            rest.strip_suffix(".tar.gz")
+                .or_else(|| rest.strip_suffix(".zip"))
+        })
+        .filter(|p| {
+            p.split_once('-')
+                .is_some_and(|(arch, os)| !arch.is_empty() && !os.contains('-'))
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// A fresh, empty directory under the system's temporary directory.
 pub fn mktemp() -> Result<PathBuf> {
-    let s = run_capture("mktemp", &["-d"])
-        .ok_or_else(|| crate::error::CdlvsmError("mktemp failed".into()))?;
-    Ok(PathBuf::from(s))
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let base = std::env::temp_dir();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    for _ in 0..100 {
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("cdlvsm-{}-{nanos:x}-{n}", std::process::id()));
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return fail(format!("mkdir {}: {e}", dir.display())),
+        }
+    }
+    fail(format!(
+        "could not make a temporary directory in {}",
+        base.display()
+    ))
 }
 
 pub struct TmpGuard(pub PathBuf);
@@ -301,7 +419,17 @@ pub fn find_stage(tmp: &Path, stem: &str, prefix: &str) -> Result<PathBuf> {
     ))
 }
 
+/// Set the exec bit (Unix); Windows runs any `.exe`.
+#[cfg(not(unix))]
 pub fn make_executable(p: &Path) -> Result<()> {
+    fs::metadata(p)
+        .map(|_| ())
+        .map_err(|e| crate::error::CdlvsmError(format!("stat {}: {e}", p.display())))
+}
+
+#[cfg(unix)]
+pub fn make_executable(p: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     let mut perms = fs::metadata(p)
         .map_err(|e| crate::error::CdlvsmError(format!("stat {}: {e}", p.display())))?
         .permissions();

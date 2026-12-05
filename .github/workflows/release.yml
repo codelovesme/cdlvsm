@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     tags: ["v*"]
-  # Manual dry-run: builds, sanity-checks, and uploads an Actions artifact but
+  # Manual dry-run: builds, sanity-checks, and uploads Actions artifacts but
   # does NOT create a GitHub Release (guarded by `if: github.ref_type == 'tag'`
   # below), so packaging can be exercised without cutting a real tag.
   workflow_dispatch: {}
@@ -15,9 +15,27 @@ permissions:
   contents: write
 
 jobs:
+  # Each platform is built on a machine of its own kind, so every archive is
+  # a native build that has run on its own platform before it ships. The
+  # archive name `cdlvsm-<tag>-<platform>.tar.gz` is what install.sh and
+  # `cdlvsm update` look for.
   build-release:
-    name: Build release tarball (Linux x86_64)
-    runs-on: ubuntu-latest
+    name: Build ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: x86_64-linux
+            runner: ubuntu-latest
+          - platform: aarch64-linux
+            runner: ubuntu-24.04-arm
+          - platform: aarch64-macos
+            runner: macos-latest
+          - platform: x86_64-windows
+            runner: windows-latest
+          - platform: aarch64-windows
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -25,6 +43,7 @@ jobs:
 
       - name: Determine version string
         id: version
+        shell: bash
         run: |
           if [[ "${{ github.ref_type }}" == "tag" ]]; then
             echo "version=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
@@ -36,32 +55,38 @@ jobs:
       # Cargo.toml's [package] version from it before building so the binary's
       # `--version` always matches the release, rather than trusting a
       # hand-edited Cargo.toml to have been bumped. Only the leading-`v`-
-      # stripped tag (v0.2.0 -> 0.2.0) is a valid semver for Cargo.
+      # stripped tag (v0.2.0 -> 0.2.0) is a valid semver for Cargo. Perl
+      # rather than `sed -i`, whose syntax differs between GNU and macOS.
       - name: Stamp version from tag
         if: github.ref_type == 'tag'
+        shell: bash
         run: |
           set -euo pipefail
           v="${{ github.ref_name }}"
           v="${v#v}"
-          sed -i "0,/^version = \".*\"/s//version = \"$v\"/" Cargo.toml
+          V="$v" perl -pi -e 'if (!$done && s/^version = ".*"/version = "$ENV{V}"/) { $done = 1 }' Cargo.toml
           grep -m1 '^version = ' Cargo.toml
 
       - name: Build release
         run: cargo build --release
 
-      - name: Sanity check — binary runs standalone
+      - name: Sanity check — binary runs standalone, on its own platform
+        shell: bash
         run: |
           set -euo pipefail
-          target/release/cdlvsm --version
-          target/release/cdlvsm --help >/dev/null
+          exe=target/release/cdlvsm${{ runner.os == 'Windows' && '.exe' || '' }}
+          "$exe" --version
+          "$exe" --help >/dev/null
+          if command -v file >/dev/null; then file "$exe"; fi
 
       - name: Package tarball
+        shell: bash
         run: |
           set -euo pipefail
           v="${{ steps.version.outputs.version }}"
-          stage="cdlvsm-${v}-x86_64-linux"
+          stage="cdlvsm-${v}-${{ matrix.platform }}"
           mkdir -p "$stage"
-          cp target/release/cdlvsm "$stage/cdlvsm"
+          cp target/release/cdlvsm${{ runner.os == 'Windows' && '.exe' || '' }} "$stage/"
           cp LICENSE README.md "$stage/"
           tar -czf "${stage}.tar.gz" "$stage"
           echo "Built:"
@@ -70,12 +95,96 @@ jobs:
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: cdlvsm-release-${{ steps.version.outputs.version }}
+          name: cdlvsm-release-${{ steps.version.outputs.version }}-${{ matrix.platform }}
           path: "*.tar.gz"
 
-      - name: Create GitHub Release
-        if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@v2
+  # One release carrying every platform's archive, created only once all
+  # of them built.
+  publish:
+    name: Create GitHub Release
+    needs: build-release
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cdlvsm-release-*
+          merge-multiple: true
+      - run: ls -1 ./*.tar.gz
+      - uses: softprops/action-gh-release@v2
         with:
           files: "*.tar.gz"
           generate_release_notes: true
+
+  # Installed the way a user installs it — install.sh, or install.ps1 on
+  # Windows — on a clean machine of each platform: the published release
+  # for a tag; for a manual dry-run, the archive just built (CDLVSM_ARCHIVE),
+  # so the scripts are tried everywhere before anything is released. Then
+  # `cdlvsm install code`: it installs where Code is built, and elsewhere
+  # says plainly that it is not built for this machine yet.
+  install-check:
+    name: Install on ${{ matrix.platform }}
+    needs: [build-release, publish]
+    if: >-
+      always() && needs.build-release.result == 'success'
+      && (needs.publish.result == 'success' || github.ref_type != 'tag')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: x86_64-linux
+            runner: ubuntu-latest
+          - platform: aarch64-linux
+            runner: ubuntu-24.04-arm
+          - platform: aarch64-macos
+            runner: macos-latest
+          - platform: x86_64-windows
+            runner: windows-latest
+          - platform: aarch64-windows
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: The release to install
+        shell: bash
+        run: |
+          echo "PREFIX=$RUNNER_TEMP/cdlvsm" >> "$GITHUB_ENV"
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            echo "CDLVSM_CLI_VERSION=${{ github.ref_name }}" >> "$GITHUB_ENV"
+          else
+            echo "CDLVSM_ARCHIVE=$RUNNER_TEMP/built/cdlvsm-dev-${{ github.sha }}-${{ matrix.platform }}.tar.gz" >> "$GITHUB_ENV"
+          fi
+      - uses: actions/download-artifact@v4
+        if: github.ref_type != 'tag'
+        with:
+          name: cdlvsm-release-dev-${{ github.sha }}-${{ matrix.platform }}
+          path: ${{ runner.temp }}/built
+      - name: install.sh
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh install.sh
+          echo "$PREFIX/bin" >> "$GITHUB_PATH"
+      - name: install.ps1
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./install.ps1
+          "$env:PREFIX\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - name: cdlvsm runs, and installs code or says why not
+        shell: bash
+        run: |
+          # Not -e: the install's failure is looked at, not fatal.
+          set +e -uo pipefail
+          cdlvsm --version || exit 1
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            cdlvsm --version | grep -F "${GITHUB_REF_NAME#v}" || exit 1
+          fi
+          out=$(cdlvsm install code 2>&1); code=$?
+          echo "$out"
+          if grep -q "is not built for ${{ matrix.platform }}" <<<"$out"; then
+            test "$code" -eq 1
+          else
+            test "$code" -eq 0 && cdlvsm code --version
+          fi

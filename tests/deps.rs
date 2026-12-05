@@ -7,6 +7,10 @@
 //! `notes-cli` and `editor` (optional sync support). Packages known to
 //! cdlvsm (code, euglena, mike) appear with fake binaries at the end, as
 //! regressions of the install paths that used to be hard-coded.
+//!
+//! Unix only (shell-script packages and symlinks); tests/platforms.rs covers the install path on
+//! Windows too.
+#![cfg(unix)]
 
 mod common;
 
@@ -150,9 +154,10 @@ fn bad_archives_missing_releases_and_cycles_change_nothing() {
     e.ok(&["install", "rt"]);
 
     // A dependency's archive does not match its published sha256.
-    let tarball = e
-        .mirror
-        .join("sample/syncd/v0.3.0/syncd-v0.3.0-x86_64-linux.tar.gz");
+    let tarball = e.mirror.join(format!(
+        "sample/syncd/v0.3.0/syncd-v0.3.0-{}.tar.gz",
+        platform()
+    ));
     let good = fs::read(&tarball).unwrap();
     let mut bad = good.clone();
     let n = bad.len();
@@ -160,8 +165,10 @@ fn bad_archives_missing_releases_and_cycles_change_nothing() {
     fs::write(&tarball, &bad).unwrap();
     let o = e.fails(&["install", "notes"]);
     assert!(
-        o.stderr
-            .contains("syncd-v0.3.0-x86_64-linux.tar.gz does not match its published sha256"),
+        o.stderr.contains(&format!(
+            "syncd-v0.3.0-{}.tar.gz does not match its published sha256",
+            platform()
+        )),
         "{}",
         o.stderr
     );
@@ -607,10 +614,15 @@ fn without_a_user_manager_nothing_is_registered_or_claimed() {
         ("XDG_RUNTIME_DIR".into(), "/nonexistent".into()),
     ];
     let o = e.ok(&["install", "syncd"]);
+    // Linux without a reachable session bus; macOS has no systemd at all.
+    let why = if cfg!(target_os = "linux") {
+        "no systemd user manager is reachable"
+    } else {
+        "systemctl is not installed (no systemd)"
+    };
     assert!(
-        o.stderr.contains(
-            "syncd's user service was not registered: no systemd user manager is reachable"
-        ),
+        o.stderr
+            .contains(&format!("syncd's user service was not registered: {why}")),
         "{}",
         o.stderr
     );
@@ -904,6 +916,10 @@ fn euglena_gets_code_and_is_pointed_at_its_shim_across_upgrades() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "Mike's window is WebKitGTK, which cdlvsm installs only on Linux"
+)]
 fn legacy_mike_upgrades_an_old_code_and_the_old_name_still_installs() {
     let e = Env::new("mike_legacy");
     for t in ["v2.10.0", "v2.16.0"] {

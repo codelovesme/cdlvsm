@@ -32,9 +32,10 @@ use std::process::{Command, Stdio};
 use crate::catalog::{self, Source};
 use crate::download::{
     extract, fetch_asset, find_stage, latest_release, list_assets, local_releases, make_executable,
-    need, platform, sha256_file,
+    need, need_sha256, platform_name, platforms_in, sha256_file,
 };
 use crate::error::{fail, CdlvsmError, Result};
+use crate::link;
 use crate::manifest::{self, Bind, PackageInfo};
 use crate::paths;
 use crate::resolve::{self, Action, Plan, Request, Step, World};
@@ -106,9 +107,9 @@ fn recover() {
         .flatten()
         .flatten()
     {
-        // Only a half-swapped shim of ours: a symlink into the packages.
+        // Only a half-swapped shim of ours: a pointer into the packages.
         let name = entry.file_name().to_string_lossy().into_owned();
-        let ours = fs::read_link(entry.path()).is_ok_and(|t| t.starts_with(paths::packages_root()));
+        let ours = link::points_into(&entry.path(), &paths::packages_root());
         if name.starts_with('.') && name.contains(".tmp-") && ours {
             let _ = fs::remove_file(entry.path());
         }
@@ -236,7 +237,9 @@ impl World for Real {
 
     fn stage(&mut self, src: &Source, tag: &str, pinned: Option<&str>) -> Result<PackageInfo> {
         let (asset_base, label) = self.asset_settings(src);
-        let (asset, tiered, published) = resolve_asset(&src.repo, &src.name, &asset_base, tag)?;
+        let platform = platform_name()?;
+        let (asset, tiered, published) =
+            resolve_asset(&src.repo, &src.name, &asset_base, tag, &platform)?;
         if !tiered {
             if let Some(l) = &label {
                 eprintln!(
@@ -273,7 +276,7 @@ impl World for Real {
         extract(&tarball, &unpacked)?;
         let tree = find_stage(&unpacked, asset.trim_end_matches(".tar.gz"), &src.name)
             .or_else(|_| find_stage(&unpacked, asset.trim_end_matches(".tar.gz"), &asset_base))?;
-        let bin = tree.join(&src.name);
+        let bin = tree.join(paths::exe(&src.name));
         if !bin.exists() {
             return fail(format!(
                 "unexpected archive layout — no '{}' binary in {}",
@@ -311,12 +314,12 @@ impl World for Real {
     }
 }
 
-fn conventional_asset(pkg: &str, asset_base: &str, tag: &str) -> (String, bool) {
+fn conventional_asset(pkg: &str, asset_base: &str, tag: &str, platform: &str) -> (String, bool) {
     let single_code = pkg == "code"
         && crate::version::Version::parse(tag)
             .is_some_and(|v| v >= crate::version::Version::parse("0.5.0").unwrap());
     let base = if single_code { pkg } else { asset_base };
-    (format!("{base}-{tag}-x86_64-linux.tar.gz"), !single_code)
+    (format!("{base}-{tag}-{platform}.tar.gz"), !single_code)
 }
 
 /// Pick the release asset to download, with its published sha256.
@@ -331,14 +334,15 @@ fn resolve_asset(
     pkg: &str,
     asset_base: &str,
     tag: &str,
+    platform: &str,
 ) -> Result<(String, bool, Option<String>)> {
-    let preferred = format!("{asset_base}-{tag}-x86_64-linux.tar.gz");
-    let plain = format!("{pkg}-{tag}-x86_64-linux.tar.gz");
+    let preferred = format!("{asset_base}-{tag}-{platform}.tar.gz");
+    let plain = format!("{pkg}-{tag}-{platform}.tar.gz");
 
     // No listing (offline, rate-limited, private repo): assume the
     // conventional name and let the download report the real failure.
     let Some(assets) = list_assets(repo, tag) else {
-        let (asset, tiered) = conventional_asset(pkg, asset_base, tag);
+        let (asset, tiered) = conventional_asset(pkg, asset_base, tag, platform);
         return Ok((asset, tiered, None));
     };
     if let Some(a) = assets.iter().find(|a| a.name == preferred) {
@@ -346,6 +350,17 @@ fn resolve_asset(
     }
     if let Some(a) = assets.iter().find(|a| a.name == plain) {
         return Ok((plain, false, a.sha256.clone()));
+    }
+    // Built, but not for this machine: say that, not which file is missing.
+    let mut built = platforms_in(&assets, asset_base, tag);
+    built.extend(platforms_in(&assets, pkg, tag));
+    built.sort();
+    built.dedup();
+    if !built.is_empty() {
+        return fail(format!(
+            "{pkg} {tag} is not built for {platform} (built for: {}); nothing was changed",
+            built.join(", ")
+        ));
     }
     let also = if plain == preferred {
         String::new()
@@ -367,19 +382,17 @@ fn resolve_asset(
 
 fn check_platform(repo: &str) -> Result<()> {
     need("tar")?;
-    need("sha256sum")?;
+    need_sha256()?;
+    platform_name().map_err(|e| {
+        CdlvsmError(format!(
+            "{}.\nBuild from source instead — see https://github.com/{repo}#building-from-source",
+            e.0
+        ))
+    })?;
     if local_releases().is_some() {
         return Ok(());
     }
-    need("curl")?;
-    let (os, arch) = platform();
-    if os != "Linux" || arch != "x86_64" {
-        return fail(format!(
-            "prebuilt binaries are only available for Linux x86_64 (detected: {os} {arch}).\n\
-             Build from source instead — see https://github.com/{repo}#building-from-source"
-        ));
-    }
-    Ok(())
+    need("curl")
 }
 
 /// A release tag: a non-empty version pin from `env_var`, else the latest.
@@ -578,35 +591,19 @@ fn run_plan(src: &Source, root: RootSettings, tag: &str, verb: &str, dry_run: bo
     apply(&plan, &world, verb)
 }
 
-/// The shim cdlvsm writes for `pkg` at `link` is its own, or absent.
-fn shim_is_ours(link: &Path, pkg: &str) -> bool {
-    let Ok(meta) = fs::symlink_metadata(link) else {
-        return true;
-    };
-    if !meta.file_type().is_symlink() {
-        return false;
-    }
-    let Ok(target) = fs::read_link(link) else {
-        return false;
-    };
-    let resolved = if target.is_absolute() {
-        target
-    } else {
-        link.parent().unwrap_or(Path::new(".")).join(target)
-    };
-    let pkg_dir = paths::package_dir(pkg);
-    if resolved.starts_with(&pkg_dir) {
+/// The shim cdlvsm writes for `pkg` at `shim` is its own, or absent.
+fn shim_is_ours(shim: &Path, pkg: &str) -> bool {
+    if fs::symlink_metadata(shim).is_err() {
         return true;
     }
-    let pkg_canon = fs::canonicalize(&pkg_dir).unwrap_or(pkg_dir);
-    fs::canonicalize(&resolved).is_ok_and(|r| r.starts_with(&pkg_canon))
+    link::points_into(shim, &paths::package_dir(pkg))
 }
 
-fn shims_for(step: &Step, link: bool) -> Vec<PathBuf> {
+fn shims_for(step: &Step, with_bare: bool) -> Vec<PathBuf> {
     let bin = paths::bin_dir();
-    let mut out = vec![bin.join(format!("cdlvsm-{}", step.name))];
-    if link {
-        out.push(bin.join(&step.name));
+    let mut out = vec![bin.join(link::shim_name(&format!("cdlvsm-{}", step.name)))];
+    if with_bare {
+        out.push(bin.join(link::shim_name(&step.name)));
     }
     out
 }
@@ -631,7 +628,7 @@ fn apply(plan: &Plan, world: &Real, verb: &str) -> Result<()> {
                     "{} exists and was not created by cdlvsm; not replacing it. \
                      Nothing was changed.{}",
                     shim.display(),
-                    if shim.file_name() == Some(step.name.as_ref()) {
+                    if shim.file_name() == Some(link::shim_name(&step.name).as_ref()) {
                         " Install without --link to keep it."
                     } else {
                         ""
@@ -792,7 +789,7 @@ fn activate(step: &Step, plan: &Plan, world: &Real, verb: &str) -> Result<Option
         return Ok(None);
     }
 
-    make_executable(&dest.join(name))?;
+    make_executable(&dest.join(paths::exe(name)))?;
     // Repoint `current` -> <tag>, by rename.
     let tmp = pkg_dir.join(format!(".current.tmp-{}", std::process::id()));
     rm_rf(&tmp);
@@ -806,9 +803,8 @@ fn activate(step: &Step, plan: &Plan, world: &Real, verb: &str) -> Result<Option
     // this opt-in avoids colliding with VS Code's own `code` CLI on Linux.
     let bin = paths::bin_dir();
     fs::create_dir_all(&bin).map_err(|e| CdlvsmError(format!("mkdir {}: {e}", bin.display())))?;
-    let target = paths::current_link(name).join(name);
     for shim in shims_for(step, meta.link) {
-        swap_symlink(&target, &shim)?;
+        swap_shim(name, &step.tag, &shim)?;
     }
     // Record how this package was *requested*, not how the asset lookup fell
     // back this time, so `upgrade` keeps asking for the same tier.
@@ -852,9 +848,13 @@ fn activate(step: &Step, plan: &Plan, world: &Real, verb: &str) -> Result<Option
         ),
         _ => eprintln!("Installed {name}{label} {} -> {}", step.tag, dest.display()),
     }
-    eprintln!("Shim: {}", bin.join(format!("cdlvsm-{name}")).display());
+    eprintln!(
+        "Shim: {}",
+        bin.join(link::shim_name(&format!("cdlvsm-{name}")))
+            .display()
+    );
     if meta.link {
-        eprintln!("Linked: {}", bin.join(name).display());
+        eprintln!("Linked: {}", bin.join(link::shim_name(name)).display());
     }
     if let Some(place) = launcher_entry {
         eprintln!("In the applications menu: {}", place.display());
@@ -1163,16 +1163,14 @@ fn remove_package(name: &str) -> Result<()> {
     // safety property of the tool.
     let bin = paths::bin_dir();
     for shim in [format!("cdlvsm-{name}"), name.to_string()] {
-        let candidate = bin.join(&shim);
-        if fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink())
-            && shim_is_ours(&candidate, name)
-        {
+        let candidate = bin.join(link::shim_name(&shim));
+        if fs::symlink_metadata(&candidate).is_ok() && shim_is_ours(&candidate, name) {
             let _ = fs::remove_file(&candidate);
         }
     }
 
     crate::desktop::unregister(name);
-    let was_runner = crate::desktop::runs_programs(name, &paths::current_link(name));
+    let was_runner = crate::desktop::runs_programs(name, &paths::active_dir(name));
     rm_rf(&pkg_dir);
     // It opened terminal apps: they go back to the desktop's own terminal.
     if was_runner {
@@ -1262,13 +1260,14 @@ pub fn list() -> Result<()> {
     let bin = paths::bin_dir();
     for pkg in state::installed_names() {
         // Tolerate corrupted state: skip a package dir with no/broken current.
-        let Ok(target) = fs::read_link(paths::current_link(&pkg)) else {
+        let Ok(target) = link::read(&paths::current_link(&pkg)) else {
             continue;
         };
         let version = target.to_string_lossy().into_owned();
         let mut row = format!(
             "{pkg}  {version}  (shim: {})",
-            bin.join(format!("cdlvsm-{pkg}")).display()
+            bin.join(link::shim_name(&format!("cdlvsm-{pkg}")))
+                .display()
         );
         let meta = state::read_meta(&pkg).ok().flatten();
         if meta.as_ref().is_some_and(|m| !m.explicit) {
@@ -1338,17 +1337,46 @@ fn symlink(target: &Path, link: &Path) -> Result<()> {
     if let Some(parent) = link.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    std::os::unix::fs::symlink(target, link)
-        .map_err(|e| CdlvsmError(format!("symlink {}: {e}", link.display())))
+    link::create(target, link).map_err(|e| CdlvsmError(format!("symlink {}: {e}", link.display())))
+}
+
+/// Write `pkg`'s shim at `shim` for its newly active version `tag`: a
+/// symlink into `current/` on Unix; on Windows a `.cmd` naming that
+/// version's `.exe`, written again at every activation.
+fn swap_shim(pkg: &str, tag: &str, shim: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let _ = tag;
+        swap_symlink(&paths::current_link(pkg).join(pkg), shim)
+    }
+    #[cfg(not(unix))]
+    {
+        let dir = paths::package_dir(pkg);
+        let program = dir.join(tag).join(paths::exe(pkg));
+        let tmp = tmp_beside(shim);
+        rm_rf(&tmp);
+        fs::write(&tmp, link::shim_text(&dir, &program))
+            .map_err(|e| CdlvsmError(format!("write {}: {e}", tmp.display())))?;
+        fs::rename(&tmp, shim).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            CdlvsmError(format!("shim {}: {e}", shim.display()))
+        })
+    }
+}
+
+/// `.<name>.tmp-<pid>` beside `path`: where its replacement is made.
+fn tmp_beside(path: &Path) -> PathBuf {
+    path.with_file_name(format!(
+        ".{}.tmp-{}",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id()
+    ))
 }
 
 /// Point `link` at `target` by renaming a new symlink over it.
+#[cfg(unix)]
 fn swap_symlink(target: &Path, link: &Path) -> Result<()> {
-    let tmp = link.with_file_name(format!(
-        ".{}.tmp-{}",
-        link.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
-    ));
+    let tmp = tmp_beside(link);
     rm_rf(&tmp);
     symlink(target, &tmp)?;
     fs::rename(&tmp, link).map_err(|e| {
@@ -1371,6 +1399,17 @@ fn path_hint(bin: &Path) {
         }
     }
     eprintln!();
+    if cfg!(windows) {
+        eprintln!(
+            "Note: {} is not on your PATH. Add it in PowerShell with:",
+            bin.display()
+        );
+        eprintln!(
+            "  [Environment]::SetEnvironmentVariable('Path', \"{};\" + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')",
+            bin.display()
+        );
+        return;
+    }
     eprintln!(
         "Note: {} is not on your PATH. Add this to your shell profile:",
         bin.display()
@@ -1386,19 +1425,19 @@ mod asset_fallback_tests {
     fn unavailable_listing_uses_the_documented_release_layout() {
         for tier in ["code-sdk", "code-runtime"] {
             assert_eq!(
-                conventional_asset("code", tier, "v0.4.1"),
+                conventional_asset("code", tier, "v0.4.1", "x86_64-linux"),
                 (format!("{tier}-v0.4.1-x86_64-linux.tar.gz"), true)
             );
             for tag in ["v0.5.0", "v2.16.0", "v2.17.0"] {
                 assert_eq!(
-                    conventional_asset("code", tier, tag),
+                    conventional_asset("code", tier, tag, "x86_64-linux"),
                     (format!("code-{tag}-x86_64-linux.tar.gz"), false)
                 );
             }
         }
         assert_eq!(
-            conventional_asset("mike", "mike-desktop", "v0.5.0"),
-            ("mike-desktop-v0.5.0-x86_64-linux.tar.gz".into(), true)
+            conventional_asset("mike", "mike-desktop", "v0.5.0", "aarch64-macos"),
+            ("mike-desktop-v0.5.0-aarch64-macos.tar.gz".into(), true)
         );
     }
 }
