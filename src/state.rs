@@ -267,18 +267,23 @@ pub fn versions(pkg: &str) -> Vec<String> {
         .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| !n.starts_with('.') && n != "current")
-        .filter(|n| paths::package_dir(pkg).join(n).join(pkg).exists())
+        .filter(|n| {
+            paths::package_dir(pkg)
+                .join(n)
+                .join(paths::exe(pkg))
+                .exists()
+        })
         .collect();
     out.sort_by(|a, b| cmp_tags(a, b));
     out
 }
 
 pub fn active(pkg: &str) -> Option<String> {
-    let tag = fs::read_link(paths::current_link(pkg)).ok()?;
+    let tag = crate::link::read(&paths::current_link(pkg)).ok()?;
     let tag = tag.to_string_lossy().into_owned();
     paths::package_dir(pkg)
         .join(&tag)
-        .join(pkg)
+        .join(paths::exe(pkg))
         .exists()
         .then_some(tag)
 }

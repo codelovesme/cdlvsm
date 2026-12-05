@@ -31,6 +31,10 @@ jobs:
             runner: ubuntu-24.04-arm
           - platform: aarch64-macos
             runner: macos-latest
+          - platform: x86_64-windows
+            runner: windows-latest
+          - platform: aarch64-windows
+            runner: windows-11-arm
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -70,9 +74,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          target/release/cdlvsm --version
-          target/release/cdlvsm --help >/dev/null
-          file target/release/cdlvsm
+          exe=target/release/cdlvsm${{ runner.os == 'Windows' && '.exe' || '' }}
+          "$exe" --version
+          "$exe" --help >/dev/null
+          if command -v file >/dev/null; then file "$exe"; fi
 
       - name: Package tarball
         shell: bash
@@ -81,7 +86,7 @@ jobs:
           v="${{ steps.version.outputs.version }}"
           stage="cdlvsm-${v}-${{ matrix.platform }}"
           mkdir -p "$stage"
-          cp target/release/cdlvsm "$stage/cdlvsm"
+          cp target/release/cdlvsm${{ runner.os == 'Windows' && '.exe' || '' }} "$stage/"
           cp LICENSE README.md "$stage/"
           tar -czf "${stage}.tar.gz" "$stage"
           echo "Built:"
@@ -111,24 +116,56 @@ jobs:
           files: "*.tar.gz"
           generate_release_notes: true
 
-  # The published release, installed the way a user installs it — install.sh
-  # from this tag — on a clean machine of each platform.
+  # The published release, installed the way a user installs it — install.sh,
+  # or install.ps1 on Windows, from this tag — on a clean machine of each
+  # platform. Then `cdlvsm install code`: it installs where Code is built, and
+  # elsewhere says plainly that it is not built for this machine yet.
   install-check:
-    name: Install on ${{ matrix.runner }}
+    name: Install on ${{ matrix.platform }}
     needs: publish
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        include:
+          - platform: x86_64-linux
+            runner: ubuntu-latest
+          - platform: aarch64-linux
+            runner: ubuntu-24.04-arm
+          - platform: aarch64-macos
+            runner: macos-latest
+          - platform: x86_64-windows
+            runner: windows-latest
+          - platform: aarch64-windows
+            runner: windows-11-arm
     runs-on: ${{ matrix.runner }}
+    env:
+      CDLVSM_CLI_VERSION: ${{ github.ref_name }}
+      PREFIX: ${{ runner.temp }}/cdlvsm
     steps:
       - uses: actions/checkout@v4
-      - name: install.sh, then cdlvsm runs
+      - name: install.sh
+        if: runner.os != 'Windows'
         shell: bash
-        env:
-          CDLVSM_CLI_VERSION: ${{ github.ref_name }}
-          PREFIX: ${{ runner.temp }}/cdlvsm
         run: |
           set -euo pipefail
           sh install.sh
-          "$PREFIX/bin/cdlvsm" --version | grep -F "${GITHUB_REF_NAME#v}"
+          echo "$PREFIX/bin" >> "$GITHUB_PATH"
+      - name: install.ps1
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./install.ps1
+          "$env:PREFIX\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - name: cdlvsm runs, and installs code or says why not
+        shell: bash
+        run: |
+          set -uo pipefail
+          cdlvsm --version | grep -F "${GITHUB_REF_NAME#v}"
+          out=$(cdlvsm install code 2>&1); code=$?
+          echo "$out"
+          if grep -q "is not built for ${{ matrix.platform }}" <<<"$out"; then
+            test "$code" -eq 1
+          else
+            test "$code" -eq 0
+            cdlvsm code --version
+          fi

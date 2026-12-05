@@ -219,7 +219,7 @@ pub fn terminal_runner(except: &str) -> Option<(PathBuf, String)> {
         .collect();
     names.sort();
     names.into_iter().filter(|n| n != except).find_map(|name| {
-        let app = app_for(&name, &paths::current_link(&name))?;
+        let app = app_for(&name, &paths::active_dir(&name))?;
         (!app.runs_programs.is_empty()).then(|| {
             (
                 paths::bin_dir().join(format!("cdlvsm-{name}")),
@@ -359,7 +359,7 @@ pub fn refresh_terminal_apps(changed: &str) {
         if name == changed {
             continue;
         }
-        let dir = paths::current_link(&name);
+        let dir = paths::active_dir(&name);
         let is_terminal_app = app_for(&name, &dir).map(|a| a.terminal).unwrap_or(false);
         let listed =
             fs::read_to_string(applications_dir().join(format!("codelovesme-{name}.desktop")))

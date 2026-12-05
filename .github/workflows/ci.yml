@@ -20,15 +20,17 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Every platform cdlvsm ships for runs the whole suite on a machine of its
-  # own kind (ticket 383): the sample releases are built for the machine
-  # under test, so platform detection and archive naming are exercised too.
+  # Every platform cdlvsm ships for runs the suite on a machine of its own
+  # kind (ticket 383): the sample releases are built for the machine under
+  # test, so platform detection and archive naming are exercised too. On
+  # Windows the Unix-only test files compile away; tests/platforms.rs runs
+  # the install path there with a real .exe.
   build-test:
     name: Build + test (${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest, windows-11-arm]
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4

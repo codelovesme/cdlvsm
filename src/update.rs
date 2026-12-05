@@ -82,10 +82,11 @@ pub fn update() -> Result<()> {
     extract(&tarball, &tmp)?;
 
     let stage = find_stage(&tmp, &format!("cdlvsm-{tag}"), "cdlvsm")?;
-    let new_bin = stage.join("cdlvsm");
+    let exe = crate::paths::exe("cdlvsm");
+    let new_bin = stage.join(&exe);
     if !new_bin.exists() {
         return fail(format!(
-            "unexpected archive layout — no 'cdlvsm' binary in {}",
+            "unexpected archive layout — no '{exe}' binary in {}",
             stage.display()
         ));
     }
@@ -105,6 +106,16 @@ pub fn update() -> Result<()> {
     fs::copy(&new_bin, &staged)
         .map_err(|e| crate::error::CdlvsmError(format!("copy new binary into place: {e}")))?;
     make_executable(&staged)?;
+    // Windows will not replace a running .exe, but it will rename one: the
+    // old binary steps aside first, and is removed by the next update.
+    if cfg!(windows) {
+        let old = parent.join(".cdlvsm-old.exe");
+        let _ = fs::remove_file(&old);
+        fs::rename(&current_exe, &old).map_err(|e| {
+            let _ = fs::remove_file(&staged);
+            crate::error::CdlvsmError(format!("move {} aside: {e}", current_exe.display()))
+        })?;
+    }
     fs::rename(&staged, &current_exe).map_err(|e| {
         crate::error::CdlvsmError(format!("replace {}: {e}", current_exe.display()))
     })?;

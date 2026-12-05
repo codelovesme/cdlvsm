@@ -6,12 +6,21 @@
 //!   $PREFIX/share/cdlvsm/packages/<pkg>/current      symlink -> active version
 //!   $PREFIX/bin/cdlvsm-<pkg>                          shim -> current/<pkg>
 //!   $PREFIX/bin/<pkg>                                 bare command (only with --link)
+//!
+//! On Windows `$PREFIX` defaults to `%LOCALAPPDATA%\cdlvsm`, binaries are
+//! `<pkg>.exe`, `current` is a pointer file and a shim is `cdlvsm-<pkg>.cmd`
+//! (see link.rs).
 
 use std::path::PathBuf;
 
 pub fn prefix() -> PathBuf {
     if let Some(p) = std::env::var_os("PREFIX") {
         return PathBuf::from(p);
+    }
+    if cfg!(windows) {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(local).join("cdlvsm");
+        }
     }
     // Fall back to $HOME/.local. If HOME itself is unset (extremely unusual),
     // use ".local" relative to cwd rather than panicking — a clean best-effort.
@@ -46,8 +55,18 @@ pub fn metadata_path(pkg: &str) -> PathBuf {
     package_dir(pkg).join(".cdlvsm")
 }
 
+/// The active version's directory, through `current`.
+pub fn active_dir(pkg: &str) -> PathBuf {
+    crate::link::resolve(&current_link(pkg))
+}
+
+/// A package's binary file name: `<pkg>`, or `<pkg>.exe` on Windows.
+pub fn exe(pkg: &str) -> String {
+    format!("{pkg}{}", std::env::consts::EXE_SUFFIX)
+}
+
 /// The binary cdlvsm dispatches to: `.../packages/<pkg>/current/<pkg>`.
 /// Binary name == package name for every package cdlvsm manages.
 pub fn dispatch_target(pkg: &str) -> PathBuf {
-    current_link(pkg).join(pkg)
+    active_dir(pkg).join(exe(pkg))
 }

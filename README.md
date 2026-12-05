@@ -17,12 +17,20 @@ argv and inheriting stdin/stdout/stderr, exit code, and signals — so
 
 ## Install
 
-Linux (x86_64 and ARM) and macOS (Apple silicon). On Windows, use WSL for
-now; a native Windows build is planned.
+Linux (x86_64 and ARM), macOS (Apple silicon) and Windows (x86_64 and ARM).
 
 ```bash
 curl -sSf https://raw.githubusercontent.com/codelovesme/cdlvsm/main/install.sh | sh
 ```
+
+On Windows, in PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/codelovesme/cdlvsm/main/install.ps1 | iex"
+```
+
+This installs `cdlvsm.exe` to `%LOCALAPPDATA%\cdlvsm\bin` and adds that to
+your user `PATH`. Shims there are `cdlvsm-<pkg>.cmd`.
 
 Installs the `cdlvsm` binary to `~/.local/bin` (override with `PREFIX=...`;
 pin a version with `CDLVSM_CLI_VERSION=v0.x.y`). Add `~/.local/bin` to your
@@ -30,8 +38,8 @@ pin a version with `CDLVSM_CLI_VERSION=v0.x.y`). Add `~/.local/bin` to your
 
 Every package is downloaded as the archive built for your machine,
 `<name>-<tag>-<platform>.tar.gz`, with `<platform>` one of `x86_64-linux`,
-`aarch64-linux` or `aarch64-macos`. A package that has no build for your
-machine says so (`code v2.36.2 is not built for aarch64-macos`) and nothing
+`aarch64-linux`, `aarch64-macos`, `x86_64-windows` or `aarch64-windows`.
+A package that has no build for your machine says so (`code v2.36.2 is not built for aarch64-macos`) and nothing
 is changed.
 
 ## Usage

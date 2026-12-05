@@ -7,6 +7,10 @@
 //! `notes-cli` and `editor` (optional sync support). Packages known to
 //! cdlvsm (code, euglena, mike) appear with fake binaries at the end, as
 //! regressions of the install paths that used to be hard-coded.
+//!
+//! Unix only (shell-script packages and symlinks); tests/platforms.rs covers the install path on
+//! Windows too.
+#![cfg(unix)]
 
 mod common;
 
@@ -1003,32 +1007,4 @@ fn an_install_from_an_older_cdlvsm_is_explicit_and_counts_as_a_dependent() {
         o.stderr
     );
     assert!(e.ok(&["list"]).stdout.contains("needed by ide"));
-}
-
-// --- platforms -------------------------------------------------------------------
-
-#[test]
-fn a_release_not_built_for_this_machine_says_so_and_changes_nothing() {
-    let mut e = Env::new("platform");
-    e.source("tool", "");
-    e.publish("tool", "v1.0.0", "");
-
-    // The archive for this machine's own platform installs.
-    e.ok(&["install", "tool"]);
-    assert_eq!(e.current("tool"), "v1.0.0");
-    e.ok(&["uninstall", "tool"]);
-
-    // The same release, asked for from a platform it has no archive for.
-    e.extra
-        .push(("CDLVSM_PLATFORM".into(), "aarch64-windows".into()));
-    let o = e.fails(&["install", "tool"]);
-    assert!(
-        o.stderr.contains(&format!(
-            "tool v1.0.0 is not built for aarch64-windows (built for: {}); nothing was changed",
-            platform()
-        )),
-        "{}",
-        o.stderr
-    );
-    assert!(!e.pkg("tool").join("v1.0.0").exists());
 }

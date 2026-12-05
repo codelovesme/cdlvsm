@@ -7,6 +7,10 @@
 //!   - Network tests that really install `code` and `euglena` from GitHub
 //!     Releases, gated behind `CDLVSM_NETWORK_TESTS=1` so CI/offline runs stay
 //!     fast and hermetic.
+//!
+//! Unix only (hand-built symlink trees and shell scripts); tests/platforms.rs covers the install path on
+//! Windows too.
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
