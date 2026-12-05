@@ -39,8 +39,8 @@ pin a version with `CDLVSM_CLI_VERSION=v0.x.y`). Add `~/.local/bin` to your
 Every package is downloaded as the archive built for your machine,
 `<name>-<tag>-<platform>.tar.gz`, with `<platform>` one of `x86_64-linux`,
 `aarch64-linux`, `aarch64-macos`, `x86_64-windows` or `aarch64-windows`.
-A package that has no build for your machine says so (`code v2.36.2 is not built for aarch64-macos`) and nothing
-is changed.
+A package that has no build for your machine says so (`code v2.36.2 is
+not built for aarch64-macos`) and nothing is changed.
 
 ## Usage
 

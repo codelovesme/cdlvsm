@@ -140,9 +140,12 @@ jobs:
     runs-on: ${{ matrix.runner }}
     env:
       CDLVSM_CLI_VERSION: ${{ github.ref_name }}
-      PREFIX: ${{ runner.temp }}/cdlvsm
     steps:
       - uses: actions/checkout@v4
+      # `runner` is not available to a job's env, so the prefix is set here.
+      - name: Install prefix
+        shell: bash
+        run: echo "PREFIX=$RUNNER_TEMP/cdlvsm" >> "$GITHUB_ENV"
       - name: install.sh
         if: runner.os != 'Windows'
         shell: bash
