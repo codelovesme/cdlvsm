@@ -247,17 +247,19 @@ pub fn fetch_asset(repo: &str, tag: &str, asset: &str, dest: &Path) -> Result<St
     }
 }
 
-/// The command that hashes a file: coreutils' `sha256sum` (Linux), else
-/// `shasum -a 256` (macOS ships Perl's `shasum`, not coreutils), else
-/// Windows' own `certutil -hashfile`. The hash is the first 64-hex-digit word
-/// of what each prints.
+/// The command that hashes a file: Windows' own `certutil -hashfile` there
+/// (a `sha256sum` from Git on PATH escapes a `\` path, prefixing its output
+/// with a backslash), else coreutils' `sha256sum` (Linux), else `shasum -a
+/// 256` (macOS ships Perl's `shasum`, not coreutils). The hash is the first
+/// 64-hex-digit word of what each prints.
 fn sha256_command() -> Option<(&'static str, &'static [&'static str])> {
+    if cfg!(windows) {
+        return on_path("certutil").then_some(("certutil", &["-hashfile"]));
+    }
     if on_path("sha256sum") {
         Some(("sha256sum", &[]))
     } else if on_path("shasum") {
         Some(("shasum", &["-a", "256"]))
-    } else if on_path("certutil") {
-        Some(("certutil", &["-hashfile"]))
     } else {
         None
     }
