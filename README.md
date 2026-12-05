@@ -17,7 +17,8 @@ argv and inheriting stdin/stdout/stderr, exit code, and signals — so
 
 ## Install
 
-Linux x86_64 only, for now.
+Linux (x86_64 and ARM) and macOS (Apple silicon). On Windows, use WSL for
+now; a native Windows build is planned.
 
 ```bash
 curl -sSf https://raw.githubusercontent.com/codelovesme/cdlvsm/main/install.sh | sh
@@ -26,6 +27,12 @@ curl -sSf https://raw.githubusercontent.com/codelovesme/cdlvsm/main/install.sh |
 Installs the `cdlvsm` binary to `~/.local/bin` (override with `PREFIX=...`;
 pin a version with `CDLVSM_CLI_VERSION=v0.x.y`). Add `~/.local/bin` to your
 `PATH` if it isn't already.
+
+Every package is downloaded as the archive built for your machine,
+`<name>-<tag>-<platform>.tar.gz`, with `<platform>` one of `x86_64-linux`,
+`aarch64-linux` or `aarch64-macos`. A package that has no build for your
+machine says so (`code v2.36.2 is not built for aarch64-macos`) and nothing
+is changed.
 
 ## Usage
 

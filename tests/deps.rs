@@ -150,9 +150,10 @@ fn bad_archives_missing_releases_and_cycles_change_nothing() {
     e.ok(&["install", "rt"]);
 
     // A dependency's archive does not match its published sha256.
-    let tarball = e
-        .mirror
-        .join("sample/syncd/v0.3.0/syncd-v0.3.0-x86_64-linux.tar.gz");
+    let tarball = e.mirror.join(format!(
+        "sample/syncd/v0.3.0/syncd-v0.3.0-{}.tar.gz",
+        platform()
+    ));
     let good = fs::read(&tarball).unwrap();
     let mut bad = good.clone();
     let n = bad.len();
@@ -160,8 +161,10 @@ fn bad_archives_missing_releases_and_cycles_change_nothing() {
     fs::write(&tarball, &bad).unwrap();
     let o = e.fails(&["install", "notes"]);
     assert!(
-        o.stderr
-            .contains("syncd-v0.3.0-x86_64-linux.tar.gz does not match its published sha256"),
+        o.stderr.contains(&format!(
+            "syncd-v0.3.0-{}.tar.gz does not match its published sha256",
+            platform()
+        )),
         "{}",
         o.stderr
     );
@@ -991,4 +994,32 @@ fn an_install_from_an_older_cdlvsm_is_explicit_and_counts_as_a_dependent() {
         o.stderr
     );
     assert!(e.ok(&["list"]).stdout.contains("needed by ide"));
+}
+
+// --- platforms -------------------------------------------------------------------
+
+#[test]
+fn a_release_not_built_for_this_machine_says_so_and_changes_nothing() {
+    let mut e = Env::new("platform");
+    e.source("tool", "");
+    e.publish("tool", "v1.0.0", "");
+
+    // The archive for this machine's own platform installs.
+    e.ok(&["install", "tool"]);
+    assert_eq!(e.current("tool"), "v1.0.0");
+    e.ok(&["uninstall", "tool"]);
+
+    // The same release, asked for from a platform it has no archive for.
+    e.extra
+        .push(("CDLVSM_PLATFORM".into(), "aarch64-windows".into()));
+    let o = e.fails(&["install", "tool"]);
+    assert!(
+        o.stderr.contains(&format!(
+            "tool v1.0.0 is not built for aarch64-windows (built for: {}); nothing was changed",
+            platform()
+        )),
+        "{}",
+        o.stderr
+    );
+    assert!(!e.pkg("tool").join("v1.0.0").exists());
 }

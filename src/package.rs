@@ -32,7 +32,7 @@ use std::process::{Command, Stdio};
 use crate::catalog::{self, Source};
 use crate::download::{
     extract, fetch_asset, find_stage, latest_release, list_assets, local_releases, make_executable,
-    need, platform, sha256_file,
+    need, need_sha256, platform_name, platforms_in, sha256_file,
 };
 use crate::error::{fail, CdlvsmError, Result};
 use crate::manifest::{self, Bind, PackageInfo};
@@ -236,7 +236,9 @@ impl World for Real {
 
     fn stage(&mut self, src: &Source, tag: &str, pinned: Option<&str>) -> Result<PackageInfo> {
         let (asset_base, label) = self.asset_settings(src);
-        let (asset, tiered, published) = resolve_asset(&src.repo, &src.name, &asset_base, tag)?;
+        let platform = platform_name()?;
+        let (asset, tiered, published) =
+            resolve_asset(&src.repo, &src.name, &asset_base, tag, &platform)?;
         if !tiered {
             if let Some(l) = &label {
                 eprintln!(
@@ -311,12 +313,12 @@ impl World for Real {
     }
 }
 
-fn conventional_asset(pkg: &str, asset_base: &str, tag: &str) -> (String, bool) {
+fn conventional_asset(pkg: &str, asset_base: &str, tag: &str, platform: &str) -> (String, bool) {
     let single_code = pkg == "code"
         && crate::version::Version::parse(tag)
             .is_some_and(|v| v >= crate::version::Version::parse("0.5.0").unwrap());
     let base = if single_code { pkg } else { asset_base };
-    (format!("{base}-{tag}-x86_64-linux.tar.gz"), !single_code)
+    (format!("{base}-{tag}-{platform}.tar.gz"), !single_code)
 }
 
 /// Pick the release asset to download, with its published sha256.
@@ -331,14 +333,15 @@ fn resolve_asset(
     pkg: &str,
     asset_base: &str,
     tag: &str,
+    platform: &str,
 ) -> Result<(String, bool, Option<String>)> {
-    let preferred = format!("{asset_base}-{tag}-x86_64-linux.tar.gz");
-    let plain = format!("{pkg}-{tag}-x86_64-linux.tar.gz");
+    let preferred = format!("{asset_base}-{tag}-{platform}.tar.gz");
+    let plain = format!("{pkg}-{tag}-{platform}.tar.gz");
 
     // No listing (offline, rate-limited, private repo): assume the
     // conventional name and let the download report the real failure.
     let Some(assets) = list_assets(repo, tag) else {
-        let (asset, tiered) = conventional_asset(pkg, asset_base, tag);
+        let (asset, tiered) = conventional_asset(pkg, asset_base, tag, platform);
         return Ok((asset, tiered, None));
     };
     if let Some(a) = assets.iter().find(|a| a.name == preferred) {
@@ -346,6 +349,17 @@ fn resolve_asset(
     }
     if let Some(a) = assets.iter().find(|a| a.name == plain) {
         return Ok((plain, false, a.sha256.clone()));
+    }
+    // Built, but not for this machine: say that, not which file is missing.
+    let mut built = platforms_in(&assets, asset_base, tag);
+    built.extend(platforms_in(&assets, pkg, tag));
+    built.sort();
+    built.dedup();
+    if !built.is_empty() {
+        return fail(format!(
+            "{pkg} {tag} is not built for {platform} (built for: {}); nothing was changed",
+            built.join(", ")
+        ));
     }
     let also = if plain == preferred {
         String::new()
@@ -367,19 +381,17 @@ fn resolve_asset(
 
 fn check_platform(repo: &str) -> Result<()> {
     need("tar")?;
-    need("sha256sum")?;
+    need_sha256()?;
+    platform_name().map_err(|e| {
+        CdlvsmError(format!(
+            "{}.\nBuild from source instead — see https://github.com/{repo}#building-from-source",
+            e.0
+        ))
+    })?;
     if local_releases().is_some() {
         return Ok(());
     }
-    need("curl")?;
-    let (os, arch) = platform();
-    if os != "Linux" || arch != "x86_64" {
-        return fail(format!(
-            "prebuilt binaries are only available for Linux x86_64 (detected: {os} {arch}).\n\
-             Build from source instead — see https://github.com/{repo}#building-from-source"
-        ));
-    }
-    Ok(())
+    need("curl")
 }
 
 /// A release tag: a non-empty version pin from `env_var`, else the latest.
@@ -1386,19 +1398,19 @@ mod asset_fallback_tests {
     fn unavailable_listing_uses_the_documented_release_layout() {
         for tier in ["code-sdk", "code-runtime"] {
             assert_eq!(
-                conventional_asset("code", tier, "v0.4.1"),
+                conventional_asset("code", tier, "v0.4.1", "x86_64-linux"),
                 (format!("{tier}-v0.4.1-x86_64-linux.tar.gz"), true)
             );
             for tag in ["v0.5.0", "v2.16.0", "v2.17.0"] {
                 assert_eq!(
-                    conventional_asset("code", tier, tag),
+                    conventional_asset("code", tier, tag, "x86_64-linux"),
                     (format!("code-{tag}-x86_64-linux.tar.gz"), false)
                 );
             }
         }
         assert_eq!(
-            conventional_asset("mike", "mike-desktop", "v0.5.0"),
-            ("mike-desktop-v0.5.0-x86_64-linux.tar.gz".into(), true)
+            conventional_asset("mike", "mike-desktop", "v0.5.0", "aarch64-macos"),
+            ("mike-desktop-v0.5.0-aarch64-macos.tar.gz".into(), true)
         );
     }
 }

@@ -226,12 +226,37 @@ pub fn fetch_asset(repo: &str, tag: &str, asset: &str, dest: &Path) -> Result<St
     }
 }
 
-/// The sha256 of a file, through coreutils' `sha256sum`.
+/// The command that hashes a file: coreutils' `sha256sum` (Linux), else
+/// `shasum -a 256` (macOS ships Perl's `shasum`, not coreutils). Both print
+/// `<hash>  <path>`.
+fn sha256_command() -> Option<(&'static str, &'static [&'static str])> {
+    if need("sha256sum").is_ok() {
+        Some(("sha256sum", &[]))
+    } else if need("shasum").is_ok() {
+        Some(("shasum", &["-a", "256"]))
+    } else {
+        None
+    }
+}
+
+/// Fail cleanly when neither hashing command is on PATH.
+pub fn need_sha256() -> Result<()> {
+    match sha256_command() {
+        Some(_) => Ok(()),
+        None => fail("'sha256sum' or 'shasum' is required but neither is on PATH."),
+    }
+}
+
+/// The sha256 of a file, through `sha256sum` or `shasum -a 256`.
 pub fn sha256_file(path: &Path) -> Result<String> {
-    let out = Command::new("sha256sum")
+    let Some((tool, args)) = sha256_command() else {
+        return fail("'sha256sum' or 'shasum' is required but neither is on PATH.");
+    };
+    let out = Command::new(tool)
+        .args(args)
         .arg(path)
         .output()
-        .map_err(|e| crate::error::CdlvsmError(format!("failed to run sha256sum: {e}")))?;
+        .map_err(|e| crate::error::CdlvsmError(format!("failed to run {tool}: {e}")))?;
     let text = String::from_utf8_lossy(&out.stdout);
     match text.split_whitespace().next() {
         Some(hash) if out.status.success() && hash.len() == 64 => Ok(hash.to_string()),
@@ -245,10 +270,57 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 // (updating cdlvsm itself) — the download → extract → locate-binary sequence
 // is identical for both.
 
-pub fn platform() -> (String, String) {
-    let os = run_capture("uname", &["-s"]).unwrap_or_default();
-    let arch = run_capture("uname", &["-m"]).unwrap_or_default();
-    (os, arch)
+/// This machine's platform as release archives name it, `<arch>-<os>`:
+/// `x86_64-linux`, `aarch64-linux`, `aarch64-macos`, `x86_64-macos`,
+/// `x86_64-windows`, `aarch64-windows`. One name for every package.
+///
+/// It is the platform this cdlvsm was built for — each platform gets its own
+/// build — so a cdlvsm never picks another machine's archives.
+/// `CDLVSM_PLATFORM` overrides it, for tests and for trying a release's
+/// archive names from another machine.
+pub fn platform_name() -> Result<String> {
+    if let Ok(p) = std::env::var("CDLVSM_PLATFORM") {
+        if !p.is_empty() {
+            return Ok(p);
+        }
+    }
+    let os = match std::env::consts::OS {
+        os @ ("linux" | "macos" | "windows") => os,
+        other => {
+            return fail(format!(
+                "cdlvsm has no prebuilt packages for the '{other}' operating system"
+            ))
+        }
+    };
+    let arch = match std::env::consts::ARCH {
+        arch @ ("x86_64" | "aarch64") => arch,
+        other => {
+            return fail(format!(
+                "cdlvsm has no prebuilt packages for the '{other}' processor"
+            ))
+        }
+    };
+    Ok(format!("{arch}-{os}"))
+}
+
+/// The platforms a release builds `<base>-<tag>-…` for, from its asset names.
+pub fn platforms_in<'a>(assets: &'a [Asset], base: &str, tag: &str) -> Vec<&'a str> {
+    let prefix = format!("{base}-{tag}-");
+    let mut found: Vec<&str> = assets
+        .iter()
+        .filter_map(|a| a.name.strip_prefix(&prefix))
+        .filter_map(|rest| {
+            rest.strip_suffix(".tar.gz")
+                .or_else(|| rest.strip_suffix(".zip"))
+        })
+        .filter(|p| {
+            p.split_once('-')
+                .is_some_and(|(arch, os)| !arch.is_empty() && !os.contains('-'))
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    found
 }
 
 fn run_capture(cmd: &str, args: &[&str]) -> Option<String> {
