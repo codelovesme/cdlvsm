@@ -175,16 +175,16 @@ jobs:
       - name: cdlvsm runs, and installs code or says why not
         shell: bash
         run: |
-          set -uo pipefail
-          cdlvsm --version
+          # Not -e: the install's failure is looked at, not fatal.
+          set +e -uo pipefail
+          cdlvsm --version || exit 1
           if [[ "${{ github.ref_type }}" == "tag" ]]; then
-            cdlvsm --version | grep -F "${GITHUB_REF_NAME#v}"
+            cdlvsm --version | grep -F "${GITHUB_REF_NAME#v}" || exit 1
           fi
           out=$(cdlvsm install code 2>&1); code=$?
           echo "$out"
           if grep -q "is not built for ${{ matrix.platform }}" <<<"$out"; then
             test "$code" -eq 1
           else
-            test "$code" -eq 0
-            cdlvsm code --version
+            test "$code" -eq 0 && cdlvsm code --version
           fi
