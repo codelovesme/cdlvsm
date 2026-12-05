@@ -11,6 +11,8 @@
 #   PREFIX              install root (default: %LOCALAPPDATA%\cdlvsm); the
 #                       binary goes in $PREFIX\bin, which is added to the
 #                       user's PATH.
+#   CDLVSM_ARCHIVE      install this local cdlvsm-*.tar.gz instead of
+#                       downloading one (how a build is tried before release)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
@@ -38,7 +40,9 @@ if (-not (Test-Path $tar)) {
 }
 
 # --- Resolve version ------------------------------------------------------
-if ($env:CDLVSM_CLI_VERSION) {
+if ($env:CDLVSM_ARCHIVE) {
+    $tag = 'local'
+} elseif ($env:CDLVSM_CLI_VERSION) {
     $tag = $env:CDLVSM_CLI_VERSION
 } else {
     Write-Host 'Fetching latest release info...'
@@ -52,11 +56,15 @@ $url = "https://github.com/$Repo/releases/download/$tag/$asset"
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("cdlvsm-" + [System.Guid]::NewGuid())
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
-    Write-Host "Downloading $url..."
-    try {
-        Invoke-WebRequest -Uri $url -OutFile (Join-Path $tmp $asset) -UseBasicParsing
-    } catch {
-        Write-Error "cdlvsm $tag is not built for $platform (no $asset in the release)."
+    if ($env:CDLVSM_ARCHIVE) {
+        Copy-Item $env:CDLVSM_ARCHIVE (Join-Path $tmp $asset)
+    } else {
+        Write-Host "Downloading $url..."
+        try {
+            Invoke-WebRequest -Uri $url -OutFile (Join-Path $tmp $asset) -UseBasicParsing
+        } catch {
+            Write-Error "cdlvsm $tag is not built for $platform (no $asset in the release)."
+        }
     }
     & $tar -xzf (Join-Path $tmp $asset) -C $tmp
     if ($LASTEXITCODE -ne 0) { Write-Error "could not extract $asset" }

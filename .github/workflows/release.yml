@@ -116,13 +116,18 @@ jobs:
           files: "*.tar.gz"
           generate_release_notes: true
 
-  # The published release, installed the way a user installs it — install.sh,
-  # or install.ps1 on Windows, from this tag — on a clean machine of each
-  # platform. Then `cdlvsm install code`: it installs where Code is built, and
-  # elsewhere says plainly that it is not built for this machine yet.
+  # Installed the way a user installs it — install.sh, or install.ps1 on
+  # Windows — on a clean machine of each platform: the published release
+  # for a tag; for a manual dry-run, the archive just built (CDLVSM_ARCHIVE),
+  # so the scripts are tried everywhere before anything is released. Then
+  # `cdlvsm install code`: it installs where Code is built, and elsewhere
+  # says plainly that it is not built for this machine yet.
   install-check:
     name: Install on ${{ matrix.platform }}
-    needs: publish
+    needs: [build-release, publish]
+    if: >-
+      always() && needs.build-release.result == 'success'
+      && (needs.publish.result == 'success' || github.ref_type != 'tag')
     strategy:
       fail-fast: false
       matrix:
@@ -138,14 +143,22 @@ jobs:
           - platform: aarch64-windows
             runner: windows-11-arm
     runs-on: ${{ matrix.runner }}
-    env:
-      CDLVSM_CLI_VERSION: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v4
-      # `runner` is not available to a job's env, so the prefix is set here.
-      - name: Install prefix
+      - name: The release to install
         shell: bash
-        run: echo "PREFIX=$RUNNER_TEMP/cdlvsm" >> "$GITHUB_ENV"
+        run: |
+          echo "PREFIX=$RUNNER_TEMP/cdlvsm" >> "$GITHUB_ENV"
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            echo "CDLVSM_CLI_VERSION=${{ github.ref_name }}" >> "$GITHUB_ENV"
+          else
+            echo "CDLVSM_ARCHIVE=$RUNNER_TEMP/built/cdlvsm-dev-${{ github.sha }}-${{ matrix.platform }}.tar.gz" >> "$GITHUB_ENV"
+          fi
+      - uses: actions/download-artifact@v4
+        if: github.ref_type != 'tag'
+        with:
+          name: cdlvsm-release-dev-${{ github.sha }}-${{ matrix.platform }}
+          path: ${{ runner.temp }}/built
       - name: install.sh
         if: runner.os != 'Windows'
         shell: bash
@@ -163,7 +176,10 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
-          cdlvsm --version | grep -F "${GITHUB_REF_NAME#v}"
+          cdlvsm --version
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            cdlvsm --version | grep -F "${GITHUB_REF_NAME#v}"
+          fi
           out=$(cdlvsm install code 2>&1); code=$?
           echo "$out"
           if grep -q "is not built for ${{ matrix.platform }}" <<<"$out"; then

@@ -15,6 +15,8 @@
 #                       version — don't confuse the two.
 #   PREFIX              install root (default: $HOME/.local); binary goes in
 #                       $PREFIX/bin
+#   CDLVSM_ARCHIVE      install this local cdlvsm-*.tar.gz instead of
+#                       downloading one (how a build is tried before release)
 set -eu
 
 REPO="codelovesme/cdlvsm"
@@ -57,7 +59,9 @@ fi
 platform="$arch-$os"
 
 # --- Resolve version ------------------------------------------------------
-if [ -n "${CDLVSM_CLI_VERSION:-}" ]; then
+if [ -n "${CDLVSM_ARCHIVE:-}" ]; then
+    tag=local
+elif [ -n "${CDLVSM_CLI_VERSION:-}" ]; then
     tag="$CDLVSM_CLI_VERSION"
 else
     echo "Fetching latest release info..."
@@ -76,8 +80,9 @@ url="https://github.com/$REPO/releases/download/$tag/$asset"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-echo "Downloading $url..."
-if ! curl -fsSL "$url" -o "$tmp/$asset"; then
+if [ -n "${CDLVSM_ARCHIVE:-}" ]; then
+    cp "$CDLVSM_ARCHIVE" "$tmp/$asset"
+elif echo "Downloading $url..." && ! curl -fsSL "$url" -o "$tmp/$asset"; then
     echo "error: cdlvsm $tag is not built for $platform (no $asset in the release)." >&2
     echo "Build from source instead — see: https://github.com/$REPO#building-from-source" >&2
     exit 1
