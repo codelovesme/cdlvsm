@@ -62,4 +62,4 @@ jobs:
           sudo apt-get install -y --no-install-recommends python3-gi gir1.2-webkit2-4.1 xdg-desktop-portal xdg-desktop-portal-gtk
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast

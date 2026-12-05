@@ -431,6 +431,8 @@ mod tests {
     }
 
     #[test]
+    // A desktop entry's paths are Unix paths; Windows has no such entries.
+    #[cfg(unix)]
     fn a_terminal_app_opens_in_a_terminal_that_runs_programs() {
         std::env::set_var("PREFIX", "/p");
         let ide = builtin("ide").unwrap();
